@@ -16,6 +16,7 @@ struct AccountAvatar<Placeholder: View>: View {
 }
 
 struct AccountView: View {
+    var initialSection: Int = 1
     @EnvironmentObject private var model: AppModel
     @StateObject private var account = AccountService.shared
     @StateObject private var webLogin = WebLoginModel()
@@ -44,31 +45,63 @@ struct AccountView: View {
         .refreshable { if account.authenticated { await account.refresh() } else { await account.verify() } }
     }
 
-    /// Profile, counters and lists fill the page; actions used rarely wait in the menu.
+    /// Profile, counters and lists fill the page; wide screens place profile on the left and lists on the right.
     private var signedInPage: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 16) {
-                HStack(spacing: 14) {
-                    AccountAvatar(url: account.avatarURL, size: 56) { Image(systemName: "person.crop.circle.fill").font(.system(size: 52)).foregroundStyle(.orange) }
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text(account.nickname.isEmpty ? "个人红果账号" : account.nickname).font(.title3.bold()).foregroundStyle(model.appearance.ink).lineLimit(1)
-                        Text(account.profileID.isEmpty ? account.state : "红果号 \(account.profileID)").font(.caption).foregroundStyle(model.appearance.muted).lineLimit(1)
-                    }
-                    Spacer(minLength: 0)
-                    if account.busy { ProgressView() }
-                    accountMenu
+        GeometryReader { geometry in
+            let wide = geometry.size.width >= 640 || (geometry.size.width >= 600 && geometry.size.width > geometry.size.height)
+            if wide {
+                HStack(alignment: .top, spacing: 0) {
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: 16) {
+                            profileHeader
+                            profileStats
+                            if let message = account.message { Text(message).font(.footnote).foregroundStyle(model.appearance.muted) }
+                            accountFootnote
+                        }.padding(16)
+                    }.frame(width: min(340, geometry.size.width * 0.4))
+                    Divider()
+                    ScrollView {
+                        AccountPosterLists(initialSection: initialSection).padding(16)
+                    }.frame(maxWidth: .infinity)
                 }
-                if let stats = account.stats, stats.follows != nil || stats.fans != nil || stats.likes != nil {
-                    HStack(spacing: 0) {
-                        statCell("关注", stats.follows); statCell("粉丝", stats.fans); statCell("获赞", stats.likes)
-                    }.padding(.vertical, 12).background(model.appearance.surface, in: RoundedRectangle(cornerRadius: 14))
+            } else {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 16) {
+                        profileHeader
+                        profileStats
+                        if let message = account.message { Text(message).font(.footnote).foregroundStyle(model.appearance.muted) }
+                        AccountPosterLists(initialSection: initialSection)
+                        accountFootnote
+                    }.padding(.horizontal, 20).padding(.top, 8).padding(.bottom, 24)
                 }
-                if let message = account.message { Text(message).font(.footnote).foregroundStyle(model.appearance.muted) }
-                AccountPosterLists()
-                Text("历史每次读取最近 50 部，历史与收藏各缓存最多 200 部，预约分类各读取 20 部，不代表完整云端备份。\n“同步此后观看进度”默认关闭，开启后只同步此后实际播放的集数和位置，本机旧历史不会上传。退出账号不会删除本机收藏与历史。")
-                    .font(.caption2).lineSpacing(3).foregroundStyle(model.appearance.muted)
-            }.padding(.horizontal, 20).padding(.top, 8).padding(.bottom, 24)
+            }
         }.appBackground(model.appearance)
+    }
+
+    private var profileHeader: some View {
+        HStack(spacing: 14) {
+            AccountAvatar(url: account.avatarURL, size: 56) { Image(systemName: "person.crop.circle.fill").font(.system(size: 52)).foregroundStyle(.orange) }
+            VStack(alignment: .leading, spacing: 4) {
+                Text(account.nickname.isEmpty ? "个人红果账号" : account.nickname).font(.title3.bold()).foregroundStyle(model.appearance.ink).lineLimit(1)
+                Text(account.profileID.isEmpty ? account.state : "红果号 \(account.profileID)").font(.caption).foregroundStyle(model.appearance.muted).lineLimit(1)
+            }
+            Spacer(minLength: 0)
+            if account.busy { ProgressView() }
+            accountMenu
+        }
+    }
+
+    @ViewBuilder private var profileStats: some View {
+        if let stats = account.stats, stats.follows != nil || stats.fans != nil || stats.likes != nil {
+            HStack(spacing: 0) {
+                statCell("关注", stats.follows); statCell("粉丝", stats.fans); statCell("获赞", stats.likes)
+            }.padding(.vertical, 12).background(model.appearance.surface, in: RoundedRectangle(cornerRadius: 14))
+        }
+    }
+
+    private var accountFootnote: some View {
+        Text("历史每次读取最近 50 部，历史与收藏各缓存最多 200 部，预约分类各读取 20 部，不代表完整云端备份。\n“同步此后观看进度”默认关闭，开启后只同步此后实际播放的集数和位置，本机旧历史不会上传。退出账号不会删除本机收藏与历史。")
+            .font(.caption2).lineSpacing(3).foregroundStyle(model.appearance.muted)
     }
 
     private var accountMenu: some View {
@@ -138,25 +171,31 @@ struct AccountView: View {
 /// The account's history, favorites, likes and reservations as three posters across. History comes first.
 struct AccountPosterLists: View {
     /// 播放历史 shows this one list, without the section picker.
-    var historyOnly = false
+    var fixedSection: Int?
     @EnvironmentObject private var model: AppModel
     @ObservedObject private var account = AccountService.shared
-    @State private var selected = 1
+    @State private var selected: Int
     @State private var opening: PosterTarget?
+
+    init(fixedSection: Int? = nil, initialSection: Int = 1) {
+        self.fixedSection = fixedSection
+        _selected = State(initialValue: initialSection)
+    }
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
-            if !historyOnly {
+            if fixedSection == nil {
                 Picker("账户片单", selection: $selected) {
                     Text("历史").tag(1); Text("收藏").tag(0); Text("点赞").tag(3); Text("预约").tag(2)
                 }.pickerStyle(.segmented)
             }
-            if selected == 0 {
+            let section = fixedSection ?? selected
+            if section == 0 {
                 if account.favorites.isEmpty { empty("暂无已读取的账户收藏") }
                 else { posterGrid(account.favorites.map { ($0, nil, nil, true) }) }
-            } else if selected == 1 {
+            } else if section == 1 {
                 if account.history.isEmpty { empty("暂无已读取的账户历史") }
                 else { posterGrid(account.history.map { ($0.drama, "第 \($0.episodeIndex) 集 · \(Int($0.position) / 60):\(String(format: "%02d", Int($0.position) % 60))", $0, true) }) }
-            } else if selected == 3 {
+            } else if section == 3 {
                 if account.likes.isEmpty { empty("暂无已读取的账户点赞") }
                 else { posterGrid(account.likes.map { ($0, nil, nil, true) }) }
             } else {
@@ -189,7 +228,7 @@ private struct PosterTarget: Hashable {
     let resume: LibraryEntry?
 }
 
-private struct CookieImportSheet: View {
+struct CookieImportSheet: View {
     let completed: (String,String,String,String) -> Void
     @Environment(\.dismiss) private var dismiss
     @State private var cookie = ""

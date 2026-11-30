@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 import Foundation
 import Combine
+import CryptoKit
 
 @MainActor
 final class LibraryStore: ObservableObject {
@@ -11,11 +12,17 @@ final class LibraryStore: ObservableObject {
     @Published private(set) var storageLocked = false
     private let fileURL: URL
     private var lastWrite = Date.distantPast
+    private var accountStore: (id: String, store: LibraryStore)?
+    private var accountChanges: AnyCancellable?
+    private var hiddenThrough: [String: Date] = [:]
+    private var clearedThrough: Date?
 
     private struct Snapshot: Codable {
         var version: Int = 1
         var favorites: [LibraryEntry]
         var history: [LibraryEntry]
+        var hiddenThrough: [String: Date]?
+        var clearedThrough: Date?
     }
 
     init(directory: URL? = nil) {
@@ -35,6 +42,8 @@ final class LibraryStore: ObservableObject {
                 let snapshot = try JSONDecoder().decode(Snapshot.self, from: data)
                 favorites = normalized(snapshot.favorites)
                 history = normalized(snapshot.history)
+                hiddenThrough = snapshot.hiddenThrough ?? [:]
+                clearedThrough = snapshot.clearedThrough
             }
             storageLocked = false; storageError = nil
         } catch {
@@ -45,13 +54,68 @@ final class LibraryStore: ObservableObject {
 
     func isFavorite(_ drama: Drama) -> Bool { favorites.contains { $0.id == drama.id } }
 
+    /// Login-specific playback stays on this device even when cloud progress reporting is disabled.
+    func historyStore(for owner: String?) -> LibraryStore {
+        guard let owner, !owner.isEmpty else { return self }
+        if let accountStore, accountStore.id == owner { return accountStore.store }
+        let key = SHA256.hash(data: Data(owner.utf8)).map { String(format: "%02x", $0) }.joined()
+        let store = LibraryStore(directory: fileURL.deletingLastPathComponent().appendingPathComponent("history-" + key))
+        accountStore = (owner, store)
+        accountChanges = store.objectWillChange.sink { [weak self] in self?.objectWillChange.send() }
+        return store
+    }
+
+    func visibleHistory(owner: String?, cloud: [LibraryEntry]) -> [LibraryEntry] {
+        guard let owner else { return history }
+        let scoped = historyStore(for: owner)
+        let other = (history + cloud).filter {
+            $0.updatedAt > max(scoped.clearedThrough ?? .distantPast, scoped.hiddenThrough[$0.id] ?? .distantPast)
+        }
+        // Stable sorting gives the scoped observation priority on ties. Each source retains its own storage limit.
+        return AccountRules.mergingHistory(scoped.history + other, limit: scoped.history.count + other.count)
+    }
+
+    func removeFromVisibleHistory(_ entry: LibraryEntry, owner: String?) {
+        guard let owner else { removeHistory(id: entry.id); return }
+        let scoped = historyStore(for: owner)
+        guard !scoped.storageLocked else { return }
+        scoped.hiddenThrough[entry.id] = max(scoped.hiddenThrough[entry.id] ?? .distantPast, max(entry.updatedAt, Date()))
+        scoped.removeHistory(id: entry.id)
+    }
+
+    func visibleFavorites(cloud: [Drama], progress: [LibraryEntry]) -> [LibraryEntry] {
+        let watched = Dictionary(uniqueKeysWithValues: progress.map { ($0.id, $0) })
+        var seen = Set<String>()
+        var result = favorites.map { favorite in
+            seen.insert(favorite.id)
+            return watched[favorite.id] ?? favorite
+        }
+        for drama in cloud where seen.insert(drama.id).inserted {
+            result.append(watched[drama.id] ?? LibraryEntry(drama: drama, episodeID: "", episodeIndex: 0, position: 0, updatedAt: .distantPast))
+        }
+        return result
+    }
+
+    func clearVisibleHistory(_ visible: [LibraryEntry], owner: String?) {
+        guard let owner else { clearHistory(); return }
+        let scoped = historyStore(for: owner)
+        guard !scoped.storageLocked else { return }
+        let cutoff = max(Date(), scoped.clearedThrough ?? .distantPast)
+        scoped.clearedThrough = cutoff
+        scoped.hiddenThrough = scoped.hiddenThrough.filter { $0.value > cutoff }
+        for entry in visible where entry.updatedAt > cutoff {
+            scoped.hiddenThrough[entry.id] = max(entry.updatedAt, scoped.hiddenThrough[entry.id] ?? .distantPast)
+        }
+        scoped.clearHistory()
+    }
+
     func toggleFavorite(_ drama: Drama) {
         guard !storageLocked else { return }
         if isFavorite(drama) { favorites.removeAll { $0.id == drama.id } }
         else {
             let old = progress(for: drama.id)
             favorites.insert(LibraryEntry(drama: drama, episodeID: old?.episodeID ?? "", episodeIndex: old?.episodeIndex ?? 1,
-                                          position: old?.position ?? 0, updatedAt: Date()), at: 0)
+                                          position: old?.position ?? 0, updatedAt: Date(), completed: old?.completed ?? false), at: 0)
             favorites = normalized(favorites)
         }
         save()
@@ -73,22 +137,29 @@ final class LibraryStore: ObservableObject {
     func progress(for dramaID: String) -> LibraryEntry? {
         history.first { $0.id == dramaID } ?? favorites.first { $0.id == dramaID }
     }
-    func updatePosition(dramaID: String, episodeID: String, position: Double) {
+    func updatePosition(dramaID: String, episodeID: String, position: Double, completed: Bool = false) {
         guard !storageLocked else { return }
         guard position.isFinite, position >= 0 else { return }
-        if let index = history.firstIndex(where: { $0.id == dramaID && $0.episodeID == episodeID }) {
-            history[index].position = position
+        let observedAt = Date()
+        func update(_ entries: inout [LibraryEntry]) {
+            guard let index = entries.firstIndex(where: { $0.id == dramaID && $0.episodeID == episodeID }),
+                  !entries[index].completed, completed || entries[index].position != position else { return }
+            entries[index].position = position
+            entries[index].completed = completed
+            entries[index].updatedAt = observedAt
         }
-        if let index = favorites.firstIndex(where: { $0.id == dramaID && $0.episodeID == episodeID }) {
-            favorites[index].position = position
-        }
+        update(&history)
+        update(&favorites)
         if Date().timeIntervalSince(lastWrite) >= 2 { save() }
     }
     func removeHistory(id: String) { guard !storageLocked else { return }; history.removeAll { $0.id == id }; save() }
     func removeFavorite(id: String) { guard !storageLocked else { return }; favorites.removeAll { $0.id == id }; save() }
     func clearHistory() { guard !storageLocked else { return }; history.removeAll(); save() }
     func clearFavorites() { guard !storageLocked else { return }; favorites.removeAll(); save() }
-    func flush() { save() }
+    func flush() {
+        save()
+        accountStore?.store.flush()
+    }
 
     private func normalized(_ values: [LibraryEntry]) -> [LibraryEntry] {
         var seen = Set<String>()
@@ -100,7 +171,8 @@ final class LibraryStore: ObservableObject {
     private func save() {
         guard !storageLocked else { return }
         do {
-            let data = try JSONEncoder().encode(Snapshot(favorites: favorites, history: history))
+            let data = try JSONEncoder().encode(Snapshot(favorites: favorites, history: history,
+                hiddenThrough: hiddenThrough.isEmpty ? nil : hiddenThrough, clearedThrough: clearedThrough))
             try data.write(to: fileURL, options: .atomic)
             lastWrite = Date()
             storageError = nil

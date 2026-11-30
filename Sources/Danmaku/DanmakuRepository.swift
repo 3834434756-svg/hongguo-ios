@@ -46,12 +46,6 @@ private extension Array where Element == String {
     }
 }
 
-/// 请求签名形态：App 形态（完整签名头）与播放器形态（v5 三头）。
-enum DanmakuSignatureMode: CaseIterable, Sendable {
-    case app
-    case player
-}
-
 /// 评论窗口：一页评论加服务端建议的下一窗口起点。
 struct DanmakuWindow: Sendable {
     let comments: [Danmaku]
@@ -63,30 +57,47 @@ struct DanmakuWindow: Sendable {
 /// gateway-policed; a risk-control reply carries a server-dictated cooldown that is honored
 /// before retrying. Empty or censored replies degrade to an empty window instead of failing.
 ///
-/// 主机与签名形态会在失败或空正文时自动轮换：上游只改其中一维（换域或换签名族）时，
-/// 弹幕不需要改代码就能继续工作。
+/// 遇到空正文或传输失败时换下一个主机重试；签名形态固定为 App 形态（评论接口只认这一种，
+/// v5 形态固定返回 110001）。进程内首次遇到稀疏弹幕窗口时做一次候选身份择优。
 actor DanmakuRepository {
     static let windowMs: Int64 = 30_000
+    static let videoUserAgent = "com.phoenix.read/71332 (Linux; U; Android 16; zh_CN; 25053RT47C; Build/BP2A.250605.031.A3; Cronet/TTNetVersion:04657795 2026-01-23 QuicVersion:c67e9834 2025-09-08)"
+
+    typealias Transport = @Sendable (URLRequest) async throws -> Data
 
     private let signer: ProtocolSigner
     /// 评论是匿名面，用每进程固定的随机安装身份，不用播放身份；查询与 medusa 必须一致。
-    private let device: [String: String]
-    /// 当前使用的主机与签名形态；成功后保持不变，失败或空正文时轮换。
+    private var device: [String: String]
+    /// 身份择优用的候选身份生成器；为 nil 时不启用（便于离线测试精确控制）。
+    private let identityCandidates: (@Sendable () -> [String: String])?
+    private let transport: Transport?
+    /// 当前使用的主机；成功后保持不变，失败或空正文时轮换。
     private var hostIndex = 0
-    private var modeIndex = 0
+    /// 每个进程只做一次身份比较，避免反复抽奖。
+    private var identityChecked = false
     /// Negative means "no request yet": the first call must not sleep.
     private var lastRequestAt: TimeInterval = -1
     private let clock: @Sendable () -> TimeInterval
     private let nowMs: @Sendable () -> Int64
     private let sleeper: @Sendable (TimeInterval) async throws -> Void
 
-    init(signer: ProtocolSigner = .shared, clock: @escaping @Sendable () -> TimeInterval = { ProcessInfo.processInfo.systemUptime },
+    init(signer: ProtocolSigner = .shared,
+         device: [String: String]? = nil,
+         identityCandidates: (@Sendable () -> [String: String])? = nil,
+         transport: Transport? = nil,
+         clock: @escaping @Sendable () -> TimeInterval = { ProcessInfo.processInfo.systemUptime },
          nowMs: @escaping @Sendable () -> Int64 = { Int64(Date().timeIntervalSince1970 * 1000) },
          sleeper: @escaping @Sendable (TimeInterval) async throws -> Void = { try await Task.sleep(for: .seconds($0)) }) {
         self.signer = signer
+        self.device = device ?? Self.freshAnonymousDevice()
+        self.identityCandidates = identityCandidates
+        self.transport = transport
         self.clock = clock
         self.nowMs = nowMs
         self.sleeper = sleeper
+    }
+
+    static func freshAnonymousDevice() -> [String: String] {
         // Anonymous comment identity: the platform bans identities it sees abused, so comments get
         // fresh install ids once per process instead of the playback identity.
         var profile = PlaybackRegistration.deviceProfile
@@ -95,7 +106,7 @@ actor DanmakuRepository {
         profile["device_id"] = Self.randomInstallID()
         profile["iid"] = Self.randomInstallID()
         profile["cdid"] = UUID().uuidString.lowercased()
-        self.device = profile
+        return profile
     }
 
     /// Fetches the window starting at startMs, following in-window pagination (bounded).
@@ -105,7 +116,10 @@ actor DanmakuRepository {
         var nextStart: Int64 = -1
         var pages = 0
         while true {
-            let page = try await fetchWithRetry(seriesID: seriesID, vid: vid, durationMs: durationMs, startMs: startMs, cursor: cursor)
+            var page = try await fetchWithRetry(seriesID: seriesID, vid: vid, durationMs: durationMs, startMs: startMs, cursor: cursor)
+            if pages == 0 {
+                page = await maybeImproveIdentity(seriesID: seriesID, vid: vid, durationMs: durationMs, startMs: startMs, cursor: cursor, page: page)
+            }
             comments += page.comments
             if nextStart < 0 { nextStart = page.nextStartMs }
             cursor = page.cursor
@@ -114,6 +128,31 @@ actor DanmakuRepository {
         }
         let start = nextStart > startMs ? nextStart : startMs + Self.windowMs
         return DanmakuWindow(comments: Self.dedupe(comments), nextStartMs: start)
+    }
+
+    /// 身份择优：首次遇到“有弹幕但不多”（1..19 条）的窗口时，用同一个窗口再请求一个候选身份，
+    /// 留条数多的那个。服务端按匿名身份分配弹幕子集，同一窗口换身份可差 3~6 倍。
+    private func maybeImproveIdentity(seriesID: String, vid: String, durationMs: Int64, startMs: Int64, cursor: String, page: DanmakuPage) async -> DanmakuPage {
+        guard let provider = identityCandidates, !identityChecked else { return page }
+        let current = page.comments.count
+        if current <= 0 { return page }
+        if current > Self.identityCompareMax {
+            identityChecked = true
+            return page
+        }
+        identityChecked = true
+        let candidate = provider()
+        do {
+            let payload = try Self.body(seriesID: seriesID, vid: vid, durationMs: durationMs, startMs: startMs, cursor: cursor)
+            let text = try await send(vid: vid, body: payload, using: candidate)
+            if text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return page }
+            let candidatePage = try parse(text, startMs: startMs)
+            if candidatePage.comments.count > current {
+                device = candidate
+                return candidatePage
+            }
+        } catch { }
+        return page
     }
 
     private func fetchWithRetry(seriesID: String, vid: String, durationMs: Int64, startMs: Int64, cursor: String) async throws -> DanmakuPage {
@@ -149,59 +188,61 @@ actor DanmakuRepository {
         return try ProtocolJSON.data(payload)
     }
 
-    /// 取一页评论。先用当前主机与签名形态；遇到空正文（网关软拦截的固定表现）或传输失败时，
-    /// 轮换到下一个主机／签名形态再试一次——上游只改其中一维时无需改代码即可自愈。
+    /// 取一页评论。先用当前主机；遇到空正文（网关软拦截的固定表现）或传输失败时，
+    /// 换下一个主机再试一次。
     private func post(vid: String, body: Data) async throws -> String {
         try await throttle()
         var firstFailure: Error?
         for _ in 0..<Self.maxTransportTries {
             do {
-                let text = try await send(vid: vid, body: body)
+                let text = try await send(vid: vid, body: body, using: device)
                 if !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return text }
             } catch {
                 if firstFailure == nil { firstFailure = error }
             }
-            advanceTransport()
+            advanceHost()
         }
         if let firstFailure { throw firstFailure }
         return ""
     }
 
-    private func send(vid: String, body: Data) async throws -> String {
+    private func send(vid: String, body: Data, using identity: [String: String]) async throws -> String {
         let hosts = CommentProtocol.hosts()
         let base = hosts[hostIndex % hosts.count] + CommentProtocol.path(vid)
-        let query = device.keys.sorted().map { [$0, device[$0]!] }
-        let now = nowMs()
-        let signed: SignedProtocolRequest
-        switch DanmakuSignatureMode.allCases[modeIndex % DanmakuSignatureMode.allCases.count] {
-        case .app:
-            signed = try await signer.signedRequest(baseURL: base, query: query, body: body, device: device)
-        case .player:
-            // v5 三头形态（x-khronos / x-helios / x-medusa），对齐播放的 signPlaybackV5。
-            signed = try await signer.signedPlaybackV5(baseURL: base, query: query, body: body, device: device, now: now)
-        }
+        var params = identity
+        params["ts"] = String(nowMs() / 1000)
+        let query = params.keys.sorted().map { [$0, params[$0]!] }
+        let signed = try await signer.signedRequest(baseURL: base, query: query, body: body, device: identity)
         var headers = signed.headers
-        headers["User-Agent"] = PlaybackRegistration.userAgent
+        headers["User-Agent"] = Self.videoUserAgent
+        headers["Accept"] = "application/json; charset=utf-8,application/x-protobuf"
+        headers["x-tt-request-tag"] = "t=0;n=0"
+        headers["passport-sdk-version"] = "50561"
+        headers["sdk-version"] = "2"
+        headers["x-xs-from-web"] = "0"
+        headers["x-tt-dt"] = ""
+        headers["x-vc-bdturing-sdk-version"] = "3.7.2.cn"
         headers["comment-source"] = String(CommentProtocol.commentSource)
         headers["server-channel"] = String(CommentProtocol.serverChannel)
-        if headers["Content-Type"] == nil { headers["Content-Type"] = "application/json; charset=utf-8" }
+        if headers["Content-Type"] == nil { headers["Content-Type"] = "application/json; charset=UTF-8" }
         var request = URLRequest(url: signed.url, timeoutInterval: 30)
         request.httpMethod = "POST"; request.httpBody = body; request.httpShouldHandleCookies = false
         for (name, value) in headers { request.setValue(value, forHTTPHeaderField: name) }
-        let data = try await DramaAPI.responseData(for: request, playback: false) { attempt in
-            try await Self.session.data(for: attempt)
+        let data: Data
+        if let transport {
+            data = try await transport(request)
+        } else {
+            data = try await DramaAPI.responseData(for: request, playback: false) { attempt in
+                try await Self.session.data(for: attempt)
+            }
         }
         guard data.count <= Self.maxBytes else { throw HGError.message("弹幕响应过大") }
         return String(decoding: data, as: UTF8.self)
     }
 
-    /// 主机用完再换签名形态：两个维度都轮换，任一维度变化都能自愈。
-    private func advanceTransport() {
-        hostIndex += 1
-        if hostIndex >= CommentProtocol.hosts().count {
-            hostIndex = 0
-            modeIndex = (modeIndex + 1) % DanmakuSignatureMode.allCases.count
-        }
+    /// 空正文或失败时换下一个主机：协议与签名形态固定为 App 形态，只换域名。
+    private func advanceHost() {
+        hostIndex = (hostIndex + 1) % CommentProtocol.hosts().count
     }
 
     private func throttle() async throws {
@@ -226,26 +267,35 @@ actor DanmakuRepository {
         }
         guard let data = ProtocolJSON.dictionary(payload["data"]) as [String: Any]? else { return deadWindow }
         let rows = ProtocolJSON.array(data["data_list"])
-        let comments: [Danmaku] = rows.compactMap { item in
-            let row = ProtocolJSON.dictionary(item)
-            let comment = ProtocolJSON.dictionary(row["comment"])
-            guard !comment.isEmpty else { return nil }
-            let common = ProtocolJSON.dictionary(comment["common"])
-            let text = ProtocolJSON.text(ProtocolJSON.dictionary(common["content"])["text"]).trimmingCharacters(in: .whitespacesAndNewlines)
-            let offset = ProtocolJSON.integer(ProtocolJSON.dictionary(comment["expand"])["offset_time"])
-            guard !text.isEmpty, offset > 0 else { return nil }
-            let digg = ProtocolJSON.integer(ProtocolJSON.dictionary(ProtocolJSON.dictionary(comment["stat"])["digg_count"])["value"])
-            return Danmaku(id: ProtocolJSON.text(comment["comment_id"]), offsetMs: Int64(max(0, offset)), text: text, diggCount: max(0, digg))
-        }
+        let comments = rows.compactMap(Self.decodeComment)
         let listInfo = ProtocolJSON.dictionary(data["common_list_info"])
         var nextStart = Int64(ProtocolJSON.integer(ProtocolJSON.dictionary(data["extra"])["next_query_danmaku_list_time"]))
         if nextStart == 0 { nextStart = -1 }
         if nextStart <= startMs { nextStart = startMs + Self.windowMs }
         return DanmakuPage(comments: comments, nextStartMs: nextStart, cursor: ProtocolJSON.text(listInfo["cursor"]),
-                           hasMore: ProtocolJSON.integer(listInfo["has_more"]) != 0)
+                           hasMore: ProtocolJSON.bool(listInfo["has_more"]))
     }
 
     // MARK: - Shared helpers
+
+    static func decodeComment(_ row: Any) -> Danmaku? {
+        let comment = ProtocolJSON.dictionary(ProtocolJSON.dictionary(row)["comment"])
+        let common = ProtocolJSON.dictionary(comment["common"])
+        let text = ProtocolJSON.text(ProtocolJSON.dictionary(common["content"])["text"])
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let rawOffset = ProtocolJSON.dictionary(comment["expand"])["offset_time"]
+        if let number = rawOffset as? NSNumber, CFGetTypeID(number) == CFBooleanGetTypeID() { return nil }
+        guard !text.isEmpty, let offset = Int64(ProtocolJSON.text(rawOffset)), offset >= 0 else { return nil }
+        let stat = ProtocolJSON.dictionary(comment["stat"])
+        let rawDigg = stat["digg_count"]
+        let digg: Int
+        if let nested = rawDigg as? [String: Any] {
+            digg = ProtocolJSON.integer(nested["value"])
+        } else {
+            digg = ProtocolJSON.integer(rawDigg)
+        }
+        return Danmaku(id: ProtocolJSON.text(comment["comment_id"]), offsetMs: offset, text: text, diggCount: max(0, digg))
+    }
 
     static func dedupe(_ rows: [Danmaku]) -> [Danmaku] {
         var seen = [String: Danmaku]()
@@ -268,6 +318,8 @@ actor DanmakuRepository {
 
     private static let maxTransportTries = 2
     private static let maxPagesPerWindow = 3
+    /// 身份择优的比较上限：1..19 条才值得比较，≥20 视为当前身份已经够密。
+    private static let identityCompareMax = 19
     private static let maxCooldownRetries = 2
     private static let throttleSeconds: TimeInterval = 0.18
     private static let maxBytes = 2 * 1024 * 1024
@@ -284,5 +336,5 @@ actor DanmakuRepository {
 
 /// One shared repository for every episode the player opens.
 enum DanmakuAPI {
-    static let repository = DanmakuRepository()
+    static let repository = DanmakuRepository(identityCandidates: { DanmakuRepository.freshAnonymousDevice() })
 }

@@ -104,12 +104,21 @@ enum GuessFeed {
         try await ProtocolSigner.shared.signedRequest(baseURL: base, query: query, body: nil, device: device)
     }
 
+    /// The 猜你喜欢 tab's own cell and plan. They identify the tab, not a session: the server returns the same pair for
+    /// every entry (measured 2026-11-25), and a continuation needs neither the entry's session nor its (empty) version tag.
+    static let directFlow = GuessFlow(cellID: "7294257141911650341", planID: "7294257258253254693", versionTag: "")
+
     /// Reads one batch. A non-zero `code` is retried on the next host from offset 0; errors thrown by `fetch` (HTTP,
     /// network) are not retried, except an empty reply to a signed request, which drops that identity first.
+    ///
+    /// `directFlow` opens a round straight on the cell continuation at `input.offset`, skipping the entry request. The
+    /// entry is the slowest and least productive call of a cold start (about 1.6 s for 2–3 works, where a continuation
+    /// returns 4–6), so the first screen reads the continuation first; any retry still moves to the entry as usual.
     static func batch(account: GuessAccount?, cursor input: GuessCursor,
                       identity: () async throws -> RegisteredIdentity? = { nil },
                       forget: (RegisteredIdentity) async -> Void = { _ in },
                       sign: Sign = defaultSign,
+                      directFlow: GuessFlow? = nil,
                       fetch: (URLRequest) async throws -> [String: Any]) async throws -> GuessBatch {
         guard (0...maxOffset).contains(input.offset) else { throw HGError.message("猜你喜欢分页超出范围") }
         var cursor = input, restarted = false
@@ -117,6 +126,8 @@ enum GuessFeed {
             let last = attempt == hosts.count - 1
             if attempt > 0 { cursor.restartServer(); restarted = true }
             let registered = cursor.unsigned ? nil : try await identity()
+            // The direct continuation is bound to the identity it is sent with, so the check below keeps it.
+            if attempt == 0, let directFlow { cursor.flow = directFlow; cursor.identityID = registered?.deviceID }
             if registered?.deviceID != cursor.identityID && cursor.hasProgress { cursor.restartServer(); restarted = true }
             cursor.identityID = registered?.deviceID
             let flow = cursor.flow
@@ -290,13 +301,21 @@ enum GuessFeed {
 
 /// One browse round of 猜你喜欢 for one owner. The feed gives a few cards per batch and its has_more flags are
 /// unreliable, so a page reads up to 3 batches until 6 new cards arrive; a page with nothing new ends the round.
+/// The first page returns as soon as a batch contains any unseen work.
 /// `GuessFeed.batch` advances the server cursor (rows served on the entry, next_offset on the cell continuation).
 ///
 /// A refresh by the same owner keeps the last 540 shown ids (hongguoTV 3d319a6): a rebuilt server session that only
 /// returns old works is reported as such instead of replaying them as new recommendations.
+///
+/// A round's first page reads the cell continuation directly (`GuessFeed.directFlow`), which skips the entry request
+/// that used to add about 1.6 s to every cold start for only 2–3 works. The continuation answers from a fixed start, so
+/// its opening offset advances with what this owner has already seen; if it fails or yields no new works, the page falls
+/// back to the entry and continues exactly as before.
 actor GuessPager {
     nonisolated let owner: UUID?
     private let fetch: @Sendable (GuessCursor) async throws -> GuessBatch
+    /// The continuation-first form of `fetch`; nil disables the fast path and reads the entry as before.
+    private let directFetch: (@Sendable (GuessCursor) async throws -> GuessBatch)?
     private var cursor = GuessCursor()
     private var seen = [String]()
     private var inherit: GuessPager?
@@ -306,11 +325,20 @@ actor GuessPager {
     private var restored = false
 
     init(owner: UUID?, previous: GuessPager? = nil, history: RecommendationHistory? = nil, historyKey: String = "anonymous",
-         fetch: @escaping @Sendable (GuessCursor) async throws -> GuessBatch) {
-        self.owner = owner; self.fetch = fetch
+         fetch: @escaping @Sendable (GuessCursor) async throws -> GuessBatch,
+         direct: (@Sendable (GuessCursor) async throws -> GuessBatch)? = nil) {
+        self.owner = owner; self.fetch = fetch; self.directFetch = direct
         self.history = history; self.historyKey = historyKey
         inherit = previous?.owner == owner ? previous : nil
     }
+
+    /// Where a round opens on the continuation. The server pages about six works per offset step, so a start as far in
+    /// as this owner has already seen reaches works that are new to it; nothing seen yet opens at the start.
+    static func openingOffset(seen: Int) -> Int {
+        min(maxOffsetStep * (seen / maxOffsetStep), GuessFeed.maxOffset - maxOffsetStep)
+    }
+    /// One server page of the continuation, in offset units (measured 2026-11-25: next_offset advances by 6).
+    static let maxOffsetStep = 6
 
     var seenIDs: [String] { get async { await restoreSeen(); return seen } }
 
@@ -326,20 +354,50 @@ actor GuessPager {
         try Task.checkCancellation()
         let firstPage = batches == 0
         var dramas = [Drama](), requests = 0
-        while dramas.count < 6 && requests < 3 && cursor.offset <= GuessFeed.maxOffset {
-            var request = cursor
-            request.filterIDs = seen
-            let batch = try await fetch(request)
-            try Task.checkCancellation()
-            requests += 1; batches += 1
-            cursor = batch.cursor
-            for drama in batch.dramas where !seen.contains(drama.id) { seen.append(drama.id); dramas.append(drama) }
-            if seen.count > RecommendationHistory.limit { seen.removeFirst(seen.count - RecommendationHistory.limit) }
+        var nextCursor = cursor
+        var nextSeen = seen
+        var received = 0
+        if firstPage, let directFetch, cursor.offset <= GuessFeed.maxOffset {
+            var opening = cursor; opening.filterIDs = seen
+            opening.offset = Self.openingOffset(seen: seen.count)
+            do {
+                let batch = try await directFetch(opening)
+                try Task.checkCancellation()
+                requests += 1; received += 1
+                nextCursor = batch.cursor
+                Self.absorb(batch.dramas, into: &dramas, seen: &nextSeen)
+            } catch is CancellationError { throw CancellationError() }
+            catch { requests += 1 } // The continuation did not answer: the entry below reads the round as before.
         }
+        while dramas.count < (firstPage ? 1 : 6) && requests < 3 && nextCursor.offset <= GuessFeed.maxOffset {
+            var request = nextCursor
+            request.filterIDs = nextSeen
+            let batch: GuessBatch
+            do { batch = try await fetch(request) }
+            catch {
+                try Task.checkCancellation()
+                if error is CancellationError || dramas.isEmpty { throw error }
+                break
+            }
+            try Task.checkCancellation()
+            requests += 1; received += 1
+            nextCursor = batch.cursor
+            Self.absorb(batch.dramas, into: &dramas, seen: &nextSeen)
+        }
+        try Task.checkCancellation()
+        cursor = nextCursor
+        seen = nextSeen
+        batches += received
         if let history { await history.remember(seen, for: historyKey) }
         if firstPage && dramas.isEmpty && !seen.isEmpty {
             throw HGError.message("推荐接口暂未返回新作品（最近已去重 \(seen.count) 部），可稍后刷新，或切换其他分类继续发现。")
         }
         return DramaPage(dramas: dramas, hasMore: !dramas.isEmpty && cursor.offset <= GuessFeed.maxOffset, nextOffset: batches)
+    }
+
+    /// Adds the works this owner has not seen; `seen` keeps its last `RecommendationHistory.limit` entries.
+    private static func absorb(_ batch: [Drama], into dramas: inout [Drama], seen: inout [String]) {
+        for drama in batch where !seen.contains(drama.id) { seen.append(drama.id); dramas.append(drama) }
+        if seen.count > RecommendationHistory.limit { seen.removeFirst(seen.count - RecommendationHistory.limit) }
     }
 }

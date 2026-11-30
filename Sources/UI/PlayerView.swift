@@ -5,7 +5,10 @@ import UIKit
 struct PlayerScreen: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.accessibilityVoiceOverEnabled) private var voiceOver
+    @Environment(\.accessibilitySwitchControlEnabled) private var switchControl
     @EnvironmentObject private var library: LibraryStore
+    @ObservedObject private var model: AppModel
     @StateObject private var session: PlayerSession
     @StateObject private var surface = PlayerSurface()
     @State private var episodesVisible = false
@@ -16,6 +19,7 @@ struct PlayerScreen: View {
     @State private var resumeAfterDetail = false
     // Page drag: the current picture follows the finger and the neighbouring episode number slides in.
     @State private var pageHeight: CGFloat = 1
+    @State private var playerInsets = EdgeInsets()
     @State private var dragOffset: CGFloat = 0
     @State private var dragging = false
     @State private var sliding = false
@@ -25,12 +29,16 @@ struct PlayerScreen: View {
     /// Landscape is full-screen viewing, whether 全屏观看 turned the screen or the user did: episodes change from the
     /// controls, the episode sheet or autoplay rather than by swiping.
     @State private var landscape = false
+    @State private var touchLocked = false
+    @State private var loadingAllowedFor: PlayerLoadingPhase?
     /// Where the progress was when a hold-then-drag began; set while that drag moves the progress.
     @State private var seekDragStart: Double?
     /// Set when the episode changed under a hold-then-drag; the rest of that gesture moves nothing.
     @State private var seekDragAbandoned = false
     /// Holding for 2× hides the same elements, for as long as the hold lasts.
-    private var chromeHidden: Bool { cleanScreen || session.holding }
+    private var chromeHidden: Bool { touchLocked || cleanScreen || session.holding }
+    private var loadingPhase: PlayerLoadingPhase { PlayerLoadingPhase(ticket: session.playID, rendered: session.rendered) }
+    private var showsLoading: Bool { (!session.switchedEpisode && !session.seamlessTransition) || loadingAllowedFor == loadingPhase }
     /// Just under a picture wider than tall, as in the official app.
     private var fullScreenOffered: Bool {
         !landscape && !chromeHidden && session.rendered && session.error == nil && !dragging && !sliding && !surface.pipActive
@@ -39,7 +47,7 @@ struct PlayerScreen: View {
 
     private let requestID: UUID
 
-    init(request: PlaybackRequest, model: AppModel) { requestID = request.id; _session = StateObject(wrappedValue: PlayerSession(request: request, app: model)) }
+    init(request: PlaybackRequest, model: AppModel) { requestID = request.id; self.model = model; _session = StateObject(wrappedValue: PlayerSession(request: request, app: model)) }
 
     var body: some View {
         GeometryReader { geometry in
@@ -47,7 +55,7 @@ struct PlayerScreen: View {
                 VStack(spacing: 0) {
                     // The insets keep touches near the controls from reaching the picture; with the controls gone the whole screen responds.
                     Color.clear.frame(height: cleanScreen ? 0 : (geometry.size.height < 420 ? 58 : 70)).allowsHitTesting(false)
-                    VideoGestureView(enabled: !sliding && !episodesVisible && !speedsVisible && !detailVisible && (!session.scrubbing || seekDragStart != nil),
+                    VideoGestureView(enabled: !touchLocked && !sliding && !episodesVisible && !speedsVisible && !detailVisible && (!session.scrubbing || seekDragStart != nil),
                                      tap: videoTapped, doubleTap: videoDoubleTapped, holdBegan: { seekDragAbandoned = false; session.beginHold() }, holdEnded: session.endHold,
                                      dragChanged: dragChanged, dragEnded: dragEnded, dragCancelled: dragCancelled,
                                      seekChanged: seekDragChanged, seekEnded: seekDragEnded, seekCancelled: seekDragCancelled,
@@ -58,16 +66,23 @@ struct PlayerScreen: View {
                         .accessibilityAction(named: "下一集") { session.next() }
                         .accessibilityAction(named: "上一集") { session.previous() }
                     Color.clear.frame(height: cleanScreen ? 0 : (geometry.size.height < 420 ? 112 : 174)).allowsHitTesting(false)
-                }.ignoresSafeArea(edges: cleanScreen ? .all : []).zIndex(1)
+                }.ignoresSafeArea(edges: cleanScreen ? .all : []).allowsHitTesting(!touchLocked).accessibilityHidden(touchLocked).zIndex(1)
                 if let start = seekDragStart, session.duration > 0 {
                     SeekDragBadge(target: session.previewPosition, duration: session.duration, delta: session.previewPosition - start)
                         .allowsHitTesting(false).transition(.opacity).zIndex(1.7)
                 }
-                // 长按 2×:控制栏淡出后,顶部中央提示加速进行中;开始拖动时由 SeekDragBadge 接管。
+                // 长按加速：控制栏淡出后，顶部中央提示加速进行中；开始拖动时由 SeekDragBadge 接管。
                 if session.holding {
-                    HoldSpeedBadge()
+                    HoldSpeedBadge(speed: session.holdSpeed)
                         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top).padding(.top, 8)
                         .allowsHitTesting(false).transition(.opacity).zIndex(2.5)
+                } else if let notice = session.qualityNotice {
+                    Text(notice).font(.caption.weight(.semibold)).foregroundStyle(.white)
+                        .padding(.horizontal, 14).padding(.vertical, 8)
+                        .background(.black.opacity(0.68), in: Capsule())
+                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top).padding(.top, 8)
+                        .allowsHitTesting(false).transition(.opacity).zIndex(2.5)
+                        .accessibilityIdentifier("player.qualityNotice")
                 }
                 if fullScreenOffered {
                     GeometryReader { full in
@@ -85,19 +100,29 @@ struct PlayerScreen: View {
                     chrome { topBar }
                     Spacer(minLength: 10)
                     if dragging || sliding { EmptyView() }
-                    else if session.preparing { preparationPanel.allowsHitTesting(false) }
                     else if let error = session.error { errorPanel(error) }
+                    else if session.preparing {
+                        if showsLoading { preparationPanel.allowsHitTesting(false) }
+                    }
                     else if chromeHidden { EmptyView() }
-                    else if session.buffering { ProgressView().tint(.white).scaleEffect(1.4).allowsHitTesting(false) }
+                    else if session.buffering || (!session.rendered && session.player != nil) {
+                        if showsLoading { ProgressView().tint(.white).scaleEffect(1.4).allowsHitTesting(false) }
+                    }
                     else if !session.isPlaying && session.player != nil {
                         Button(action: session.toggle) { Image(systemName: "play.fill").font(.system(size: 38)).frame(width: 82, height: 82).background(.black.opacity(0.3), in: Circle()) }.buttonStyle(.plain).accessibilityLabel("继续播放")
                     }
                     Spacer(minLength: 10)
                     if let end = session.endMessage { chrome { Text(end).font(.caption).foregroundStyle(.white.opacity(0.8)).padding(.bottom, 12) } }
                     chrome { bottomBar(compact: geometry.size.height < 420) }
-                }.padding(.horizontal, 20).padding(.top, 6).padding(.bottom, landscape ? 0 : 12).zIndex(2).allowsHitTesting(!sliding)
+                }.padding(.horizontal, 20).padding(.top, 6).padding(.bottom, landscape ? 0 : 12).zIndex(2)
+                    .allowsHitTesting(!sliding && !touchLocked).accessibilityHidden(touchLocked)
+                if landscape, !surface.pipActive, touchLocked || !chromeHidden {
+                    PlayerTouchLock(locked: $touchLocked, alwaysShow: voiceOver || switchControl)
+                        .zIndex(3)
+                }
             }.foregroundStyle(.white)
             .animation(.easeOut(duration: 0.18), value: chromeHidden)
+            .onChange(of: geometry.safeAreaInsets, initial: true) { _, insets in playerInsets = insets }
         }
         // The picture sits behind everything at the full screen size, under the home indicator and the camera
         // housing as well, so full screen reaches every edge whatever space the controls take.
@@ -128,19 +153,26 @@ struct PlayerScreen: View {
                     if UIApplication.shared.applicationState == .background, !surface.pipActive, !surface.pipStarting { session.suspend() }
                 }
             }
-            .onChange(of: landscape) { _, _ in cleanScreen = false }
+            .onChange(of: landscape) { _, _ in touchLocked = false; cleanScreen = false }
+            .onChange(of: touchLocked) { _, _ in cleanScreen = false; session.endHold() }
+            .task(id: loadingPhase) { [phase = loadingPhase] in
+                guard session.switchedEpisode || session.seamlessTransition else { return }
+                try? await Task.sleep(for: .milliseconds(300))
+                if !Task.isCancelled { loadingAllowedFor = phase }
+            }
             // An episode that changes mid-drag (autoplay at the end of a 2× hold, for example) ends that drag. The
             // gesture view's own cancellation can arrive during a view update, where its state change is dropped.
             .onChange(of: session.index) { _, _ in if seekDragStart != nil { seekDragCancelled(); seekDragAbandoned = true } }
             // In full screen the controls step aside after a few seconds of playback.
             .task(id: autoHideKey) {
-                guard landscape, !cleanScreen, session.isPlaying, !session.scrubbing, !episodesVisible, !speedsVisible, !detailVisible else { return }
+                guard landscape, !touchLocked, !cleanScreen, !voiceOver, !switchControl, session.isPlaying, !session.scrubbing, !episodesVisible, !speedsVisible, !danmakuVisible, !detailVisible else { return }
                 try? await Task.sleep(for: .seconds(4))
                 if !Task.isCancelled { cleanScreen = true }
             }
             .onChange(of: episodesVisible) { _, shown in if shown { session.endHold() } }
             .onChange(of: speedsVisible) { _, shown in if shown { session.endHold() } }
             .onChange(of: session.app.preloadNext) { _, _ in session.preferencesChanged() }
+            .onChange(of: session.app.autoNext) { _, _ in session.preferencesChanged() }
             // Anything the viewer has to act on brings the controls back: an error, the end of the last episode, a pause they did not ask for.
             .onChange(of: session.error) { _, error in if error != nil { cleanScreen = false } }
             .onChange(of: session.endMessage) { _, message in if message != nil { cleanScreen = false } }
@@ -195,10 +227,11 @@ struct PlayerScreen: View {
         resumeAfterDetail = false
     }
 
-    private var autoHideKey: String { "\(landscape)-\(cleanScreen)-\(session.isPlaying)-\(session.scrubbing)-\(episodesVisible || speedsVisible || detailVisible)" }
+    private var autoHideKey: String { "\(landscape)-\(cleanScreen)-\(session.isPlaying)-\(session.scrubbing)-\(episodesVisible || speedsVisible || danmakuVisible || detailVisible)-\(touchLocked)-\(voiceOver || switchControl)" }
 
     /// 全屏观看 holds landscape; leaving it holds portrait until the player closes, even with the phone held sideways.
     private func enterFullScreen() { InterfaceOrientationLock.lock(.landscape, rotate: true) }
+    private var manuallyFullScreen: Bool { landscape && InterfaceOrientationLock.mask == .landscape }
     private func exitFullScreen() { InterfaceOrientationLock.lock(.portrait, rotate: true) }
 
     /// Controls fade out with the screen and stop taking touches and VoiceOver focus.
@@ -232,26 +265,29 @@ struct PlayerScreen: View {
             Color.black
             PlayerSurfaceView(surface: surface)
             // 弹幕在画面之上、手势层之下：开关和设置都不影响单击、双击与长按手势。
-            // 带子从顶部开始（竖屏让出顶栏，横屏贴顶），底部信息区不受影响。
-            if session.app.danmaku.enabled, !surface.pipActive, session.duration > 0 {
-                let headerPad: CGFloat = landscape ? 0 : (pageHeight < 420 ? 58 : 70)
-                let coverage = CGFloat(session.app.danmaku.coverage)
-                let band = max(0, (pageHeight - headerPad) * CGFloat(DanmakuPrefs.coverageFractions[Int(coverage)]))
-                let slack = CGFloat(18 * DanmakuPrefs.fontScale(session.app.danmaku.font)) * 0.8
+            // 带子从顶部开始（竖屏让出顶栏和底部控制，横屏保留窄顶距），底部信息区不受影响。
+            if model.danmaku.enabled, !surface.pipActive, session.duration > 0 {
+                let headerPad: CGFloat = landscape ? 5 : max(88, playerInsets.top + 52)
+                let footerPad: CGFloat = landscape ? 0 : max(160, playerInsets.bottom + 140)
+                let usableHeight = max(0, pageHeight - headerPad - footerPad)
+                let band = usableHeight * CGFloat(DanmakuPrefs.coverageFraction(model.danmaku.coverage))
+                let slack = CGFloat(18 * DanmakuPrefs.fontScale(model.danmaku.font)) * 0.8
                 if band > 0 {
                     DanmakuOverlay(seriesID: session.detail.drama.id, episodeID: session.episode.id,
                         durationSeconds: session.duration, player: session.player,
-                        settings: session.app.danmaku, bandHeight: band)
+                        settings: model.danmaku, bandHeight: band)
                         .frame(maxWidth: .infinity)
-                        .frame(height: band + slack)
-                        .offset(y: headerPad)
+                        .frame(height: min(band + slack, usableHeight))
+                        .padding(.top, headerPad)
+                        .frame(maxHeight: .infinity, alignment: .top)
                         .allowsHitTesting(false)
                         .transition(.opacity)
                 }
             }
-            // Fade the picture in once its first frame is on screen instead of popping from black; cover instantly on switch.
-            Color.black.opacity(session.rendered ? 0 : 1).animation(session.rendered ? Animation.easeOut(duration: 0.24) : nil, value: session.rendered)
-            if !session.rendered && (dragging || sliding) { EpisodePlaceholder(number: session.episode.index, title: session.detail.drama.title) }
+            // Fade the picture in once its first frame is on screen; keep the last frame visible during seamless transitions.
+            Color.black.opacity((session.rendered || session.seamlessTransition) ? 0 : 1)
+                .animation(session.rendered ? Animation.easeOut(duration: 0.24) : nil, value: session.rendered)
+            if !session.rendered && !session.seamlessTransition && (dragging || sliding) { EpisodePlaceholder(number: session.episode.index, title: session.detail.drama.title) }
             if surface.pipActive {
                 VStack(spacing: 10) { Image(systemName: "pip").font(.system(size: 34)); Text("正在小窗播放").font(.subheadline) }.foregroundStyle(.white.opacity(0.6))
             }
@@ -313,13 +349,29 @@ struct PlayerScreen: View {
 
     private var topBar: some View {
         HStack(alignment: .center, spacing: 13) {
-            Button { if landscape { exitFullScreen() } else { session.stop(); dismiss() } } label: { Image(systemName: "chevron.left").font(.title3.weight(.semibold)).frame(width: 40, height: 44).background(.black.opacity(0.18), in: Circle()) }.accessibilityLabel(landscape ? "退出全屏" : "关闭播放器")
+            Button { if manuallyFullScreen { exitFullScreen() } else { session.stop(); dismiss() } } label: { Image(systemName: "chevron.left").font(.title3.weight(.semibold)).frame(width: 40, height: 44).background(.black.opacity(0.18), in: Circle()) }.accessibilityLabel(manuallyFullScreen ? "退出全屏" : "关闭播放器")
             Button(action: openDetail) {
                 VStack(alignment: .leading, spacing: 4) {
                     HStack(spacing: 3) { Text(session.detail.drama.title).font(.subheadline.weight(.semibold)).lineLimit(1); Image(systemName: "chevron.right").font(.caption2.weight(.bold)).foregroundStyle(.white.opacity(0.6)) }
                     Text("第 \(visibleEpisode.index) 集 / 共 \(session.detail.episodes.count) 集").font(.caption).foregroundStyle(.white.opacity(0.7))
                 }.frame(maxWidth: .infinity, minHeight: 44, alignment: .leading).contentShape(Rectangle())
             }.accessibilityLabel("\(session.detail.drama.title)，第 \(visibleEpisode.index) 集").accessibilityHint("打开短剧详情").accessibilityIdentifier("player.dramaTitle")
+            Menu {
+                Picker("清晰度", selection: Binding(get: { model.playbackQuality }, set: { session.setQuality($0) })) {
+                    ForEach(PlaybackQuality.options, id: \.self) { quality in
+                        Text(PlaybackQuality.label(quality)).tag(quality)
+                    }
+                }
+            } label: {
+                Text(PlaybackQuality.label(model.playbackQuality))
+                    .font(.footnote.weight(.semibold))
+                    .padding(.horizontal, 10).frame(minHeight: 32)
+                    .background(.black.opacity(0.24), in: Capsule())
+                    .frame(minHeight: 44).contentShape(Rectangle())
+            }
+            .accessibilityLabel("清晰度")
+            .accessibilityValue(PlaybackQuality.label(model.playbackQuality))
+            .accessibilityIdentifier("player.quality")
             if surface.pipPossible {
                 Button { if surface.pipActive { surface.stopPictureInPicture() } else { surface.startPictureInPicture() } } label: { Image(systemName: surface.pipActive ? "pip.exit" : "pip.enter").font(.title3).frame(width: 40, height: 44) }.accessibilityLabel(surface.pipActive ? "退出小窗" : "小窗播放").accessibilityIdentifier("player.pip")
             }
@@ -337,7 +389,7 @@ struct PlayerScreen: View {
 
     private func bottomBar(compact: Bool) -> some View {
         VStack(alignment: .leading, spacing: compact ? 6 : 13) {
-            if !compact { HStack { Text("第 \(visibleEpisode.index) 集").font(.title3.bold()); Spacer(); Text("双击暂停 · 长按 2× · 长按后左右拖动调进度").font(.caption2).foregroundStyle(.white.opacity(0.55)).lineLimit(1).minimumScaleFactor(0.8) } }
+            if !compact { HStack { Text("第 \(visibleEpisode.index) 集").font(.title3.bold()); Spacer(); Text("双击暂停 · 长按 \(PlaybackSpeed.label(session.holdSpeed)) · 长按后左右拖动调进度").font(.caption2).foregroundStyle(.white.opacity(0.55)).lineLimit(1).minimumScaleFactor(0.8) } }
             HStack(spacing: 10) {
                 Text(timeLabel(session.scrubbing ? session.previewPosition : session.position)).font(.caption.monospacedDigit()).frame(minWidth: 36)
                 Slider(value: Binding(get: { session.scrubbing ? session.previewPosition : session.position }, set: { session.previewPosition = $0 }), in: 0...max(session.duration, 1), onEditingChanged: session.setSeeking).tint(Color(hex: 0xF08058)).disabled(session.duration <= 0).accessibilityLabel("播放进度")
@@ -348,10 +400,10 @@ struct PlayerScreen: View {
                 Button(action: session.toggle) { Image(systemName: session.isPlaying ? "pause.fill" : "play.fill").frame(width: 38, height: 44).contentShape(Rectangle()) }.disabled(session.player == nil).accessibilityLabel(session.isPlaying ? "暂停" : "播放")
                 Button(action: session.next) { Image(systemName: "forward.end.fill").frame(width: 38, height: 44).contentShape(Rectangle()) }.disabled(session.index + 1 >= session.detail.episodes.count).accessibilityLabel("下一集")
                 Spacer(minLength: 0)
-                DanmakuControl(enabled: session.app.danmaku.enabled,
-                    onToggle: { var next = session.app.danmaku; next.enabled.toggle(); session.app.setDanmaku(next) },
+                DanmakuControl(enabled: model.danmaku.enabled,
+                    onToggle: { var next = model.danmaku; next.enabled.toggle(); session.app.setDanmaku(next) },
                     onSettings: { danmakuVisible = true })
-                Button { speedsVisible = true } label: { Text(String(format: "%g×", session.app.speed)).font(.subheadline.weight(.semibold)).frame(minWidth: 52, minHeight: 44).contentShape(Rectangle()) }.accessibilityLabel("播放倍速").accessibilityValue(String(format: "%g×", session.app.speed)).accessibilityIdentifier("player.speed")
+                Button { speedsVisible = true } label: { Text(PlaybackSpeed.label(model.speed)).font(.subheadline.weight(.semibold)).frame(minWidth: 52, minHeight: 44).contentShape(Rectangle()) }.accessibilityLabel("播放倍速").accessibilityValue(PlaybackSpeed.label(model.speed)).accessibilityIdentifier("player.speed")
                 Button { episodesVisible = true } label: { Label("选集", systemImage: "square.grid.2x2").font(.subheadline.weight(.semibold)).frame(minHeight: 44).contentShape(Rectangle()) }.accessibilityIdentifier("player.episodes")
                 if landscape {
                     Button(action: exitFullScreen) { Image(systemName: "arrow.down.right.and.arrow.up.left").frame(width: 40, height: 44).contentShape(Rectangle()) }.accessibilityLabel("退出全屏").accessibilityIdentifier("player.exitFullScreen")
@@ -376,7 +428,7 @@ struct PlayerScreen: View {
     }
 
     private var speedSheet: some View {
-        NavigationStack { List { ForEach([Float(0.5), 0.75, 1, 1.25, 1.5, 2], id: \.self) { speed in Button { session.setSpeed(speed); speedsVisible = false } label: { HStack { Text(String(format: "%g×", speed)); Spacer(); if session.app.speed == speed { Image(systemName: "checkmark").foregroundStyle(Color(hex: 0xF08058)) } }.foregroundStyle(.white).frame(minHeight: 33) } } }.navigationTitle("播放倍速").navigationBarTitleDisplayMode(.inline).toolbar { ToolbarItem(placement: .confirmationAction) { Button("完成") { speedsVisible = false } } } }.presentationDetents([.height(405)]).presentationDragIndicator(.visible).preferredColorScheme(.dark)
+        NavigationStack { List { ForEach(PlaybackSpeed.options, id: \.self) { speed in Button { session.setSpeed(speed); speedsVisible = false } label: { HStack { Text(PlaybackSpeed.label(speed)); Spacer(); if model.speed == speed { Image(systemName: "checkmark").foregroundStyle(Color(hex: 0xF08058)) } }.foregroundStyle(.white).frame(minHeight: 28) } } }.navigationTitle("播放倍速").navigationBarTitleDisplayMode(.inline).toolbar { ToolbarItem(placement: .confirmationAction) { Button("完成") { speedsVisible = false } } } }.presentationDetents([.height(580), .large]).presentationDragIndicator(.visible).preferredColorScheme(.dark)
     }
 
     private var danmakuSheet: some View {
@@ -512,6 +564,47 @@ private struct VideoGestureView: UIViewRepresentable {
             guard pan.numberOfTouches <= 1 else { return false }
             let velocity = pan.velocity(in: view)
             return abs(velocity.y) > abs(velocity.x)
+        }
+    }
+}
+
+
+private struct PlayerLoadingPhase: Equatable {
+    let ticket: UUID
+    let rendered: Bool
+}
+
+private struct PlayerTouchLock: View {
+    @Binding var locked: Bool
+    let alwaysShow: Bool
+    @State private var reveal = 0
+    @State private var showUnlock = true
+
+    var body: some View {
+        ZStack(alignment: .leading) {
+            if locked {
+                Color.clear.contentShape(Rectangle()).ignoresSafeArea()
+                    .onTapGesture { reveal += 1; showUnlock = true }
+                    .accessibilityHidden(true)
+            }
+            if !locked || showUnlock || alwaysShow {
+                Button {
+                    locked.toggle()
+                    showUnlock = true
+                } label: {
+                    Image(systemName: locked ? "lock.open.fill" : "lock.fill")
+                        .frame(width: 48, height: 48).background(.black.opacity(0.55), in: RoundedRectangle(cornerRadius: 12))
+                }
+                .buttonStyle(.plain).padding(.leading, 12)
+                .accessibilityLabel(locked ? "解锁播放器" : "锁定播放器")
+                .accessibilityIdentifier(locked ? "player.touchUnlock" : "player.touchLock")
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
+        .task(id: "\(locked)-\(reveal)-\(alwaysShow)") {
+            guard locked, !alwaysShow else { return }
+            try? await Task.sleep(for: .seconds(4))
+            if !Task.isCancelled { showUnlock = false }
         }
     }
 }

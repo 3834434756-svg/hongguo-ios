@@ -2,7 +2,7 @@ import SwiftUI
 
 struct PosterView: View {
     let drama: Drama
-    var ratio: CGFloat = 0.72
+    var ratio: CGFloat = 0.7
     var body: some View {
         GeometryReader { geometry in
             AsyncImage(url: URL(string: drama.coverURL)) { phase in
@@ -120,12 +120,14 @@ struct ChoiceChip: View {
     }
 }
 
-/// 长按 2× 的屏幕提示,沉浸信息流与全屏播放器共用;按住期间显示,松手淡出。
+/// 长按临时加速的屏幕提示，沉浸信息流与全屏播放器共用；按住期间显示，松手淡出。
 struct HoldSpeedBadge: View {
+    var speed: Float = 2
     var body: some View {
-        Label("2× 临时加速中", systemImage: "forward.fill").font(.caption.bold()).foregroundStyle(.white)
+        let label = PlaybackSpeed.label(speed)
+        Label("\(label) 临时加速中", systemImage: "forward.fill").font(.caption.bold()).foregroundStyle(.white)
             .padding(.horizontal, 13).padding(.vertical, 8).background(.black.opacity(0.5), in: Capsule())
-            .accessibilityElement(children: .combine).accessibilityLabel("2× 临时加速播放中")
+            .accessibilityElement(children: .combine).accessibilityLabel("\(label) 临时加速播放中")
     }
 }
 

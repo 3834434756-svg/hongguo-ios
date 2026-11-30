@@ -2,7 +2,7 @@
 // Ported from hongguo-android 0.7.32 (PR #13), danmaku/DanmakuPrefs.kt.
 import Foundation
 
-/// 弹幕的显示参数。除了开关，用户只调四件事：占据屏幕多少高度、字号、透明度、滚动速度。
+/// 播放页的弹幕显示参数。
 /// 具体的行数不再单独设置——弹幕层按屏占比拿到高度后，自己用「层高 ÷ 当前字号的行高」
 /// 算出能排几行，所以同一个屏占比下，字越大行越少，字越小行越多。
 enum DanmakuPrefs {
@@ -29,6 +29,12 @@ enum DanmakuPrefs {
     static let speedLabels = ["很慢", "慢", "标准", "快", "很快"]
     static let speedDefault = 2
     static let speedScales: [Double] = [1.9, 1.45, 1, 0.62, 0.42]
+
+    static let densityLabels = ["稀疏", "标准"]
+    static let densityDefault = 1
+    static func density(_ value: Int) -> Int { min(max(value, 0), densityLabels.count - 1) }
+    static func linePitch(_ value: Int) -> CGFloat { density(value) == 0 ? 1.6 : 1.12 }
+    static func gap(_ value: Int) -> CGFloat { density(value) == 0 ? 36 : 24 }
 
     /// 文字效果三档：纯白字、细黑边、黑阴影，默认用黑边。
     static let effectLabels = ["白字", "黑边", "阴影"]
@@ -72,10 +78,63 @@ struct DanmakuSettings: Equatable, Sendable {
     var opacity: Int = DanmakuPrefs.opacityDefault
     var effect: Int = DanmakuPrefs.effectDefault
     var speed: Int = DanmakuPrefs.speedDefault
+    var density: Int = DanmakuPrefs.densityDefault
 
     /// 把每一项夹回支持的档位；持久化里可能有旧版本写入的任意整数。
     func normalized() -> DanmakuSettings {
         DanmakuSettings(enabled: enabled, coverage: DanmakuPrefs.coverage(coverage), font: DanmakuPrefs.font(font),
-                        opacity: DanmakuPrefs.opacity(opacity), effect: DanmakuPrefs.effect(effect), speed: DanmakuPrefs.speed(speed))
+                        opacity: DanmakuPrefs.opacity(opacity), effect: DanmakuPrefs.effect(effect), speed: DanmakuPrefs.speed(speed),
+                        density: DanmakuPrefs.density(density))
+    }
+}
+
+extension DanmakuSettings {
+    static func load(from defaults: UserDefaults) -> Self {
+        let permille = defaults.integer(forKey: "danmaku_coverage_permille")
+        return Self(
+            enabled: defaults.object(forKey: "danmaku_enabled") as? Bool ?? true,
+            coverage: permille > 0 ? DanmakuPrefs.coverageFromPermille(permille) : DanmakuPrefs.coverageDefault,
+            font: defaults.object(forKey: "danmaku_font") as? Int ?? DanmakuPrefs.fontDefault,
+            opacity: defaults.object(forKey: "danmaku_opacity") as? Int ?? DanmakuPrefs.opacityDefault,
+            effect: defaults.object(forKey: "danmaku_effect") as? Int ?? DanmakuPrefs.effectDefault,
+            speed: defaults.object(forKey: "danmaku_speed") as? Int ?? DanmakuPrefs.speedDefault,
+            density: defaults.object(forKey: "danmaku_density_v2") as? Int ?? DanmakuPrefs.densityDefault
+        ).normalized()
+    }
+
+    func store(in defaults: UserDefaults) {
+        let settings = normalized()
+        defaults.set(settings.enabled, forKey: "danmaku_enabled")
+        defaults.set(DanmakuPrefs.coveragePermille(settings.coverage), forKey: "danmaku_coverage_permille")
+        defaults.set(settings.font, forKey: "danmaku_font")
+        defaults.set(settings.opacity, forKey: "danmaku_opacity")
+        defaults.set(settings.effect, forKey: "danmaku_effect")
+        defaults.set(settings.speed, forKey: "danmaku_speed")
+        defaults.set(settings.density, forKey: "danmaku_density_v2")
+    }
+}
+
+enum DanmakuBadge {
+    static func label(_ count: Int) -> String? {
+        switch count {
+        case ..<20: return nil
+        case 20..<100: return "\(count / 10 * 10)+"
+        case 100..<1000: return "\(count / 100 * 100)+"
+        case 1000..<10_000:
+            return String(format: "%.1fK", locale: Locale(identifier: "en_US_POSIX"), Double(count) / 1000)
+        default:
+            return String(format: "%.1fW", locale: Locale(identifier: "en_US_POSIX"), Double(count) / 10_000)
+        }
+    }
+}
+
+enum DanmakuLayout {
+    /// Both time values are playback milliseconds. The anchor enters at the right edge.
+    static func left(width: CGFloat, positionMs: Int64, anchorMs: Int64, crossingMs: Double) -> CGFloat {
+        width * (1 - CGFloat(Double(positionMs - anchorMs) / crossingMs))
+    }
+
+    static func trackCount(band: CGFloat, pitch: CGFloat) -> Int {
+        max(1, Int((band / pitch + 0.05).rounded()))
     }
 }

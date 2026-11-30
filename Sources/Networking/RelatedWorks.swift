@@ -63,18 +63,80 @@ enum RelatedWorks {
                 guard id != currentID, ProtocolJSON.identifier(id) != nil, !title.isEmpty else { continue }
                 guard upcoming || (onlineTypes.contains(type) && !ProtocolJSON.bool(row["disable_play"]) && episodes > 0) else { continue }
                 guard works.count < 30, seen.insert(id).inserted else { continue }
-                let tag = ProtocolJSON.text(ProtocolJSON.dictionary(row["tag_info"])["text"]), index = ProtocolJSON.integer(row["season_index"])
-                let season = !tag.isEmpty ? tag : index > 0 ? "第\(index)季" : ""
+                let tag = ProtocolJSON.text(ProtocolJSON.dictionary(row["tag_info"])["text"]).trimmingCharacters(in: .whitespacesAndNewlines)
+                let rawIndex = max(0, ProtocolJSON.integer(row["season_index"]))
+                let sameIP = tag.caseInsensitiveCompare("同IP") == .orderedSame
+                let seasonNumber: Int
+                if sameIP {
+                    seasonNumber = 0
+                } else {
+                    let fromTag = parseSeasonNumber(tag)
+                    if fromTag > 0 { seasonNumber = fromTag }
+                    else if rawIndex > 0 { seasonNumber = rawIndex }
+                    else { seasonNumber = parseSeasonNumber(title) }
+                }
+                let season = !tag.isEmpty ? tag : (seasonNumber > 0 ? "第\(seasonNumber)季" : "")
                 works.append(RelatedWork(drama: Drama(id: id, title: title, coverURL: ProtocolJSON.text(row["cover"]).replacingOccurrences(of: "\\/", with: "/"),
-                    summary: ProtocolJSON.text(row["video_desc"]), episodeCount: episodes), season: season, upcoming: upcoming, seasonNumber: number(season)))
+                    summary: ProtocolJSON.text(row["video_desc"]), episodeCount: episodes), season: season, upcoming: upcoming, seasonNumber: seasonNumber))
             }
         }
         return works
     }
 
-    private static func number(_ season: String) -> Int {
-        guard let range = season.range(of: "^第[0-9]{1,3}季$", options: .regularExpression) else { return 0 }
-        return Int(season[range].filter(\.isNumber)) ?? 0
+    static func parseSeasonNumber(_ text: String) -> Int {
+        if let range = text.range(of: "第[0-9]{1,3}[季部]", options: .regularExpression),
+           let value = Int(text[range].filter(\.isNumber)), value > 0 {
+            return value
+        }
+        if let range = text.range(of: "第[一二两三四五六七八九十]{1,4}[季部]", options: .regularExpression) {
+            let matched = text[range]
+            let inner = String(matched.dropFirst().dropLast())
+            return parseChineseNumber(inner)
+        }
+        return 0
+    }
+
+    private static func parseChineseNumber(_ text: String) -> Int {
+        func digit(_ ch: Character) -> Int {
+            switch ch {
+            case "一": return 1
+            case "二", "两": return 2
+            case "三": return 3
+            case "四": return 4
+            case "五": return 5
+            case "六": return 6
+            case "七": return 7
+            case "八": return 8
+            case "九": return 9
+            default: return -1
+            }
+        }
+        let chars = Array(text)
+        guard let ten = chars.firstIndex(of: "十") else {
+            return chars.count == 1 ? max(0, digit(chars[0])) : 0
+        }
+        let tens: Int
+        if ten == 0 {
+            tens = 1
+        } else if ten == 1 {
+            let value = digit(chars[0])
+            guard value > 0 else { return 0 }
+            tens = value
+        } else {
+            return 0
+        }
+        let rest = chars[(ten + 1)...]
+        let ones: Int
+        if rest.isEmpty {
+            ones = 0
+        } else if rest.count == 1, let first = rest.first {
+            let value = digit(first)
+            guard value > 0 else { return 0 }
+            ones = value
+        } else {
+            return 0
+        }
+        return tens * 10 + ones
     }
 
     /// The season after the current work. The plan lists every season except the current one, so the current season is

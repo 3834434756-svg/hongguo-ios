@@ -31,7 +31,8 @@ import JavaScriptCore
             precondition(HGCrypto.sha256(Data(actual.utf8)).hexString == fixture["sha256"] as! String, "Node signing oracle mismatch")
             if timestamp == (fixtures.first!["timestamp"] as! NSNumber).int64Value { try await checkMobilePlayback(context: context, root: root) }
         }
-        checkDanmakuLogic()
+        let signer = ProtocolSigner(resourceDirectory: resources)
+        try await checkDanmakuLogic(signer: signer)
         try checkPublicEpisodes()
         let precise = try ProtocolJSON.object(Data(#"{"id":18446744073709551615,"larger":123456789012345678901234567890,"text":"12345678901234567890","fraction":1234567890123456.5,"exponent":1234567890123456e2}"#.utf8))
         precondition(precise["id"] as? String == "18446744073709551615")
@@ -40,7 +41,6 @@ import JavaScriptCore
         precondition(precise["fraction"] is NSNumber && precise["exponent"] is NSNumber)
         precondition(ProtocolJSON.identifier("000000") == nil && ProtocolJSON.identifier("1234\n") == nil)
 
-        let signer = ProtocolSigner(resourceDirectory: resources)
         let binary = Data([0, 255, 128, 1, 13, 10]) + (try HGCrypto.gzip(Data("synthetic binary payload".utf8)))
         let signed = try await signer.signedRequest(baseURL: "https://example.com/api", query: [["query", "短剧 !'()* "]], body: binary,
             device: ["device_id":"1000000000000001", "version_name":"7.2.2.32"])
@@ -94,10 +94,10 @@ import JavaScriptCore
             return GuessBatch(dramas: (0..<3).map { drama(cursor.offset + $0) }, session: "srv", served: 3, cursor: next)
         }
         let first = try await pager.next()
-        precondition(first.dramas.count == 6 && first.nextOffset == 2 && first.hasMore)
-        precondition(calls.values.map(\.offset) == [0, 3] && calls.values[1].session == "srv" && calls.values[1].filterIDs.count == 3)
+        precondition(first.dramas.count == 3 && first.nextOffset == 1 && first.hasMore)
+        precondition(calls.values.map(\.offset) == [0])
         let second = try await pager.next()
-        precondition(second.nextOffset > first.nextOffset)
+        precondition(second.nextOffset == 3 && second.dramas.count == 6 && calls.values[1].session == "srv" && calls.values[1].filterIDs.count == 3)
         // A fresh process/pager with the same account restores disk dedupe; another account stays independent.
         let historyRoot = FileManager.default.temporaryDirectory.appendingPathComponent("hongguo-recommendation-test-" + UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: historyRoot) }
@@ -167,6 +167,101 @@ import JavaScriptCore
         catch let error as HGError { precondition(error.localizedDescription.contains("最近已去重 1 部")) }
         let other = GuessPager(owner: UUID(), previous: repeating) { cursor in GuessBatch(dramas: [drama(1)], session: "", cursor: cursor) }
         let otherPage = try await other.next(); precondition(otherPage.dramas.count == 1)
+        // Continuation first: a round's first page skips the entry, opens past what this owner has seen, and pages on from
+        // the cursor the continuation returned.
+        final class Route: @unchecked Sendable { var entry = [GuessCursor](); var direct = [GuessCursor]() }
+        @Sendable func directBatch(_ cursor: GuessCursor, _ count: Int, _ first: Int) -> GuessBatch {
+            var next = cursor; next.offset += GuessPager.maxOffsetStep
+            return GuessBatch(dramas: (0..<count).map { drama(first + $0) }, session: "", served: count, cursor: next)
+        }
+        precondition(GuessPager.openingOffset(seen: 0) == 0 && GuessPager.openingOffset(seen: 5) == 0 && GuessPager.openingOffset(seen: 6) == 6)
+        precondition(GuessPager.openingOffset(seen: 540) == 540 && GuessPager.openingOffset(seen: 6000) == GuessFeed.maxOffset - GuessPager.maxOffsetStep)
+        let skipped = Route()
+        let fastPager = GuessPager(owner: nil, fetch: { cursor in skipped.entry.append(cursor); fatalError("The entry was read although the continuation answered") },
+                                   direct: { cursor in skipped.direct.append(cursor); return directBatch(cursor, 6, 100) })
+        let fastPage = try await fastPager.next()
+        precondition(fastPage.dramas.count == 6 && fastPage.nextOffset == 1 && skipped.entry.isEmpty && skipped.direct.count == 1, "The first page must not wait for the entry")
+        precondition(skipped.direct[0].offset == 0 && skipped.direct[0].flow == nil, "The pager leaves the flow to GuessFeed.batch")
+        let fastNext = Route()
+        let fastLater = GuessPager(owner: nil, fetch: { cursor in fastNext.entry.append(cursor); return directBatch(cursor, 6, 200) },
+                                   direct: { cursor in fastNext.direct.append(cursor); return directBatch(cursor, 6, 100) })
+        _ = try await fastLater.next()
+        let fastSecond = try await fastLater.next()
+        precondition(fastSecond.dramas.map(\.id) == (200..<206).map { drama($0).id } && fastNext.direct.count == 1 && fastNext.entry.count == 1 && fastNext.entry[0].offset == 6,
+                     "Only a round's first page is continuation-first; later pages go on from its cursor")
+        // Even a small batch is displayed immediately.
+        let topped = Route()
+        let toppedPager = GuessPager(owner: nil, fetch: { cursor in topped.entry.append(cursor); return directBatch(cursor, 6, 200) },
+                                     direct: { cursor in topped.direct.append(cursor); return directBatch(cursor, 2, 100) })
+        let toppedPage = try await toppedPager.next()
+        precondition(toppedPage.dramas.map(\.id) == [100, 101].map { drama($0).id })
+        precondition(topped.direct.count == 1 && topped.entry.isEmpty && toppedPage.nextOffset == 1)
+        // A continuation that fails hands the round to the entry, which then reads exactly as before.
+        for failure in ["throws", "empty", "cancelled"] {
+            let fell = Route()
+            let fellPager = GuessPager(owner: nil, fetch: { cursor in fell.entry.append(cursor); return directBatch(cursor, 6, 300) },
+                                       direct: { cursor in
+                fell.direct.append(cursor)
+                if failure == "throws" { throw URLError(.notConnectedToInternet) }
+                if failure == "cancelled" { withUnsafeCurrentTask { $0?.cancel() } }
+                return GuessBatch(dramas: [], session: "", cursor: cursor)
+            })
+            let page = Task { try await fellPager.next() }
+            if failure == "cancelled" {
+                do { _ = try await page.value; fatalError("A cancelled first page was accepted") } catch is CancellationError { }
+                precondition(fell.entry.isEmpty, "A cancelled round must not go on to the entry")
+            } else {
+                let result = try await page.value
+                precondition(!result.dramas.isEmpty && fell.entry.count == 1 && fell.direct.count == 1 && fell.entry[0].offset == 0,
+                             "\(failure): the entry reads the round from its start")
+                // A failed request never happened; a thin reply did, so only it counts towards the round's own position.
+                precondition(result.nextOffset == (failure == "empty" ? 2 : 1), "\(failure): nextOffset=\(result.nextOffset)")
+            }
+        }
+        // An owner with history opens past the works already shown, and still dedupes what comes back anyway.
+        let resumedRoot = FileManager.default.temporaryDirectory.appendingPathComponent("hongguo-recommendation-test-" + UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: resumedRoot) }
+        let resumedHistory = RecommendationHistory(directory: resumedRoot)
+        await resumedHistory.remember((0..<60).map { drama($0).id }, for: "resumed")
+        let resumedRoute = Route()
+        let resumedPager = GuessPager(owner: nil, history: resumedHistory, historyKey: "resumed",
+                                      fetch: { cursor in resumedRoute.entry.append(cursor); return directBatch(cursor, 6, 900) },
+                                      direct: { cursor in
+            resumedRoute.direct.append(cursor)
+            // The server's page at this offset still carries some works this owner has seen.
+            return GuessBatch(dramas: [drama(58), drama(59)] + (0..<4).map { drama(500 + $0) }, session: "", served: 6, cursor: {
+                var next = cursor; next.offset += GuessPager.maxOffsetStep; return next }())
+        })
+        let resumedPage = try await resumedPager.next()
+        precondition(resumedRoute.direct[0].offset == 60 && resumedRoute.direct[0].filterIDs.count == 60, "The round must open past the owner's history")
+        // Four new works fill the first screen, so no second request is waited for.
+        precondition(resumedPage.dramas.map(\.id) == (500..<504).map { drama($0).id } && resumedRoute.entry.isEmpty && resumedPage.nextOffset == 1,
+                     "Works already shown are dropped, and a screenful ends the first page without the entry")
+        // A batch with only one new work can open the feed. Pagination carries on from that cursor.
+        let thinRoute = Route()
+        let thinPager = GuessPager(owner: nil, history: resumedHistory, historyKey: "resumed",
+                                   fetch: { cursor in thinRoute.entry.append(cursor); return directBatch(cursor, 6, 900) },
+                                   direct: { cursor in
+            thinRoute.direct.append(cursor)
+            // Only one of this page's six works is new to the owner.
+            return GuessBatch(dramas: [drama(58), drama(59)] + (55..<60).map { drama($0) } + [drama(504)], session: "", served: 6, cursor: {
+                var next = cursor; next.offset += GuessPager.maxOffsetStep; return next }())
+        })
+        let thinPage = try await thinPager.next()
+        precondition(thinPage.dramas.map(\.id) == [drama(504).id] && thinRoute.entry.isEmpty)
+        let thinNext = try await thinPager.next()
+        precondition(thinNext.dramas.count == 6 && thinRoute.entry[0].offset == 66)
+        let partialRoute = Route()
+        let partialPager = GuessPager(owner: nil, fetch: { cursor in
+            partialRoute.entry.append(cursor)
+            if partialRoute.entry.count == 2 { throw URLError(.timedOut) }
+            return directBatch(cursor, partialRoute.entry.count == 1 ? 1 : 6, cursor.offset)
+        }, direct: { directBatch($0, 1, 999) })
+        _ = try await partialPager.next()
+        let partialPage = try await partialPager.next()
+        precondition(partialPage.dramas.map(\.id) == [drama(6).id] && partialPage.hasMore)
+        let recoveredPage = try await partialPager.next()
+        precondition(recoveredPage.dramas.count == 6 && partialRoute.entry.map(\.offset) == [6, 12, 12])
         // A non-zero code moves to the next host from the start; an error thrown by the fetch does not move at all.
         let feedObject = try ProtocolJSON.object(Data(#"{"code":0,"data":{"tab_item":[{"tab_type":16,"session_id":"fresh"}]}}"#.utf8))
         func cursor(_ session: String, _ offset: Int) -> GuessCursor { var c = GuessCursor(); c.session = session; c.offset = offset; return c }
@@ -260,11 +355,41 @@ import JavaScriptCore
         // An entry without a complete context keeps tab paging.
         let partial = try ProtocolJSON.object(Data(#"{"code":0,"data":{"tab_item":[{"tab_type":16,"bottom_unlimited":true,"client_template":7,"bookstore_id":"bad","cell_data":[{"cell_id":"9001","cell_data":[{"video_data":[{"series_id":"7600000000000000101","series_title":"甲"}]}]}]}]}}"#.utf8))
         precondition(GuessFeed.cellFlow(partial) == nil && GuessFeed.cellFlow(infinite) != nil)
+        // directFlow reads the continuation at once. The cursor it is given carries progress, so the identity check that
+        // protects an inherited session must not mistake it for one and send it back to the entry.
+        func reply(_ offset: Int, _ id: String) -> [String: Any] {
+            try! ProtocolJSON.object(Data(#"{"code":0,"data":{"next_offset":\#(offset),"cell_view":{"cell_data":[{"video_data":[{"series_id":"\#(id)","series_title":"直"}]}]}}}"#.utf8))
+        }
+        var directRequests = [URLRequest]()
+        let directBatch = try await GuessFeed.batch(account: nil, cursor: cursor("", 60), identity: { registered }, sign: fakeSign,
+                                                    directFlow: GuessFeed.directFlow) { request in
+            directRequests.append(request); return reply(66, "7600000000000000101")
+        }
+        let directQuery = URLComponents(url: directRequests[0].url!, resolvingAgainstBaseURL: false)!.queryItems!
+        precondition(directRequests.count == 1 && directRequests[0].url!.absoluteString.contains(GuessFeed.cellPath + "?"), "The entry was read before the continuation")
+        precondition(value(directQuery, "cell_id") == GuessFeed.directFlow.cellID && value(directQuery, "plan_id") == GuessFeed.directFlow.planID)
+        precondition(value(directQuery, "offset") == "60" && value(directQuery, "session_id") == nil, "A direct round needs no session")
+        precondition((value(directQuery, "version_tag") ?? "").isEmpty, "The tab's version tag is empty, so none is sent that could go stale")
+        precondition(value(directQuery, "device_id") == registered.deviceID && value(directQuery, "client_req_type") == "2" && value(directQuery, "client_template") == "7")
+        precondition(directBatch.dramas.map(\.id) == ["7600000000000000101"] && directBatch.cursor.offset == 66 && !directBatch.restarted)
+        precondition(directBatch.cursor.flow == GuessFeed.directFlow && directBatch.cursor.identityID == registered.deviceID)
+        precondition(GuessFeed.directFlow.versionTag.isEmpty, "The server sends an empty version tag; one appearing here means the tab changed")
+        // A host that refuses the direct continuation still rotates to the entry, as for any other rejection.
+        var directRotation = [URLRequest]()
+        _ = try await GuessFeed.batch(account: nil, cursor: cursor("", 60), identity: { registered }, sign: fakeSign,
+                                      directFlow: GuessFeed.directFlow) { request in
+            directRotation.append(request); return directRotation.count == 1 ? ["code": 110] : infinite
+        }
+        let described = directRotation.map { $0.url!.path + " off=" + ($0.url!.query ?? "").split(separator: "&").first { $0.hasPrefix("offset=") }.map(String.init)! + " host=" + $0.url!.host! }
+        precondition(directRotation.count == 2 && directRotation[0].url!.absoluteString.contains(GuessFeed.cellPath + "?")
+                     && directRotation[1].url!.absoluteString.contains(GuessFeed.entryPath + "?")
+                     && value(URLComponents(url: directRotation[1].url!, resolvingAgainstBaseURL: false)!.queryItems!, "offset") == "0",
+                     "A refused continuation must fall back to the entry on the next host: \(described)")
         // The real signer produces the official header set for this query shape.
         let realSigned = try await GuessFeed.signedRequest(account: nil, cursor: GuessCursor(), identity: registered, host: GuessFeed.hosts[0],
                                                            sign: { base, query, device in try await ProtocolSigner(resourceDirectory: URL(fileURLWithPath: CommandLine.arguments[1]).appendingPathComponent("Sources/Networking")).signedRequest(baseURL: base, query: query, body: nil, device: device) })
         for header in ["x-gorgon", "x-khronos", "x-medusa", "x-helios", "x-ss-req-ticket"] { precondition(realSigned.value(forHTTPHeaderField: header) != nil, header) }
-        print("PASS: 猜你喜欢 unsigned/signed request, cell continuation, fallback, parsing, pager batching and host rotation.")
+        print("PASS: 猜你喜欢 requests, immediate first batch, pagination after partial failure, continuation, cancellation and history isolation.")
         // Related works: playable types only, season numbering, and the next season after the gap.
         func relatedRow(_ id: String, _ type: Int, _ tag: String, episodes: Int = 80, extra: String = "") -> String {
             #"{"series_id":"\#(id)","title":"作品\#(id)","content_type":\#(type),"episode_cnt":\#(episodes),"cover":"https:\/\/p.example.invalid\/\#(id).jpg","video_desc":"简介","tag_info":{"text":"\#(tag)"}\#(extra)}"#
@@ -281,7 +406,55 @@ import JavaScriptCore
         precondition(RelatedWorks.nextSeason([season(1,false),season(2,false)]) == nil && RelatedWorks.nextSeason([season(1,false),season(4,false)]) == nil && RelatedWorks.nextSeason([]) == nil)
         let relatedQuery = RelatedWorks.query(id: "123", device: RelatedWorks.device())
         precondition(relatedQuery.contains(["book_id","123"]) && relatedQuery.contains(["scene","10"]) && RelatedWorks.path == "/reading/bookapi/plan/v:version/")
+        // Chinese numerals, 部 suffix, season_index and title fallback (#33).
+        precondition(RelatedWorks.parseSeasonNumber("第一季") == 1 && RelatedWorks.parseSeasonNumber("第二部") == 2)
+        precondition(RelatedWorks.parseSeasonNumber("两") == 0 && RelatedWorks.parseSeasonNumber("第两季") == 2)
+        precondition(RelatedWorks.parseSeasonNumber("第十季") == 10 && RelatedWorks.parseSeasonNumber("第十二季") == 12 && RelatedWorks.parseSeasonNumber("第二十三部") == 23)
+        let cnPlan = #"{"code":0,"data":[{"cell_name":"相关作品","show_type":547,"video_data":[{"series_id":"11","title":"测试第一季","content_type":1004,"episode_cnt":50,"cover":"","video_desc":"","tag_info":{"text":"第一季"}},{"series_id":"12","title":"测试第二部","content_type":1004,"episode_cnt":50,"cover":"","video_desc":"","tag_info":{"text":""},"season_index":3},{"series_id":"13","title":"测试第四部","content_type":1004,"episode_cnt":50,"cover":"","video_desc":"","tag_info":{"text":""}},{"series_id":"14","title":"同IP衍生第一季","content_type":1004,"episode_cnt":50,"cover":"","video_desc":"","tag_info":{"text":"同IP"}}]}]}"#
+        let cnWorks = try RelatedWorks.parse(ProtocolJSON.object(Data(cnPlan.utf8)), currentID: "99")
+        precondition(cnWorks.map(\.seasonNumber) == [1, 3, 4, 0] && RelatedWorks.nextSeason(cnWorks)?.id == "12")
         print("PASS: related works parsing and next season.")
+
+        // Playback speeds (up to 3x) and manual quality selection with nearest fallback.
+        precondition(PlaybackSpeed.options == [0.5, 0.75, 1, 1.25, 1.5, 2, 2.5, 3])
+        precondition(PlaybackSpeed.normalize(2.5) == 2.5 && PlaybackSpeed.normalize(3) == 3 && PlaybackSpeed.normalize(9) == 1)
+        precondition(PlaybackSpeed.holdRate(for: 1.5) == 2 && PlaybackSpeed.holdRate(for: 2.5) == 2.5 && PlaybackSpeed.holdRate(for: 3) == 3)
+        precondition(PlaybackQuality.options == ["", "480p", "720p", "1080p"])
+        precondition(PlaybackQuality.label("") == "自动" && PlaybackQuality.label("1080P") == "1080p")
+        precondition(PlaybackQuality.fallbackNotice(requested: "", actualDefinition: "720p") == nil)
+        precondition(PlaybackQuality.fallbackNotice(requested: "1080p", actualDefinition: "1080p") == nil)
+        precondition(PlaybackQuality.fallbackNotice(requested: "720p", actualDefinition: "700p") == nil)
+        precondition(PlaybackQuality.fallbackNotice(requested: "1080p", actualDefinition: "720p") == "本集无 1080p，已自动切换为 720p")
+        let qualityAPI = DramaAPI(resourceDirectory: resources)
+        func streamRow(codec: String, width: Int, height: Int, def: String) -> [String: Any] {
+            ["codec_type": codec, "vwidth": width, "vheight": height, "definition": def, "quality_desc": def,
+             "encrypt_info": ["encrypt": false], "main_url": "https://v1.fqnovelvod.com/\(codec)_\(def).mp4"]
+        }
+        let multiQualityModel: [String: Any] = ["video_list": [
+            streamRow(codec: "h264", width: 480, height: 854, def: "480p"),
+            streamRow(codec: "hevc", width: 720, height: 1280, def: "720p"),
+            streamRow(codec: "h264", width: 720, height: 1280, def: "720p"),
+            streamRow(codec: "h264", width: 1080, height: 1920, def: "1080p"),
+        ]]
+        let autoTrack = try await qualityAPI.modelTrack(multiQualityModel)
+        precondition(autoTrack.definition == "1080p" && autoTrack.url.lastPathComponent == "h264_1080p.mp4")
+        let picked480 = try await qualityAPI.modelTrack(multiQualityModel, quality: "480p")
+        precondition(picked480.definition == "480p" && picked480.url.lastPathComponent == "h264_480p.mp4")
+        let picked720 = try await qualityAPI.modelTrack(multiQualityModel, quality: "720p")
+        precondition(picked720.definition == "720p" && picked720.url.lastPathComponent == "h264_720p.mp4", "Same resolution prefers H.264 over HEVC")
+        let missing720Model: [String: Any] = ["video_list": [
+            streamRow(codec: "h264", width: 480, height: 854, def: "480p"),
+            streamRow(codec: "h264", width: 1080, height: 1920, def: "1080p"),
+        ]]
+        let fallback720 = try await qualityAPI.modelTrack(missing720Model, quality: "720p")
+        precondition(fallback720.definition == "480p", "Nearest short side wins (|480-720|=240 < |1080-720|=360)")
+        let tieModel: [String: Any] = ["video_list": [
+            streamRow(codec: "h264", width: 540, height: 960, def: "540p"),
+            streamRow(codec: "h264", width: 900, height: 1600, def: "900p"),
+        ]]
+        let tieTrack = try await qualityAPI.modelTrack(tieModel, quality: "720p")
+        precondition(tieTrack.definition == "900p", "Equidistant fallback prefers higher resolution")
+        print("PASS: playback speeds, manual quality selection and nearest fallback.")
         // Website boards: escaped router payload, page checks, and suggestion limits.
         func rankPage(_ route: String, number: Int = 1, success: Bool = true) -> String {
             let json = #"["rank_\#(route)/page","content",{"isSuccess":\#(success),"rankList":[{"id":"701","seriesId":"701","rank":21,"title":"甲&乙","cover":"https://p.example.invalid/1.jpg","heatText":"9万热度","description":"it's","episodeCount":80},{"seriesId":"702","rank":22,"title":"丙","episodeVids":["1","2"]},{"seriesId":"bad","title":"无效"},{"seriesId":"701","title":"重复"}],"pagination":{"pageNum":\#(number),"totalPages":5}}]"#
@@ -547,6 +720,17 @@ import JavaScriptCore
             fatalError("Rejected episodes must fail")
         } catch { precondition(error.localizedDescription == "当前分集暂未提供播放信息" && rejectCalls.routes.count == 1) }
         print("PASS: video_tab playback model request and parsing.")
+        precondition(SeriesMetricFormat.compactWan(0) == "" && SeriesMetricFormat.compactWan(-5) == "")
+        precondition(SeriesMetricFormat.compactWan(9999) == "9999")
+        precondition(SeriesMetricFormat.compactWan(590_000) == "59 万")
+        precondition(SeriesMetricFormat.compactWan(84_800_000) == "8480 万")
+        precondition(SeriesMetricFormat.compactWan(150_000_000) == "2 亿")
+        precondition(SeriesMetricFormat.heatDisplay(hotScore: 84_800_000, heatText: "红果热度值1234万") == "8480 万")
+        precondition(SeriesMetricFormat.heatDisplay(hotScore: 0, heatText: "红果热度值8480万") == "8480万")
+        precondition(SeriesMetricFormat.heatDisplay(hotScore: 0, heatText: "612万热度") == "612万")
+        precondition(DramaAPI.heatText(from: ["series_sub_title_list": ["都市", "红果热度值8480万"]]) == "红果热度值8480万")
+        precondition(DramaAPI.heatText(from: ["series_sub_title_list": ["完结", "全 80 集"]]) == "")
+        print("PASS: detail metrics formatting (heat/favorites compactWan and subtitle heat extraction).")
         try await playbackRecoveryChecks(resources: resources)
         print("PASS: 4 original Node signing vectors; exact 20/30-digit IDs; numeric-token parsing; binary/gzip body digest; URL spaces; cancelled query rejects before HTTP.")
     }

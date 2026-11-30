@@ -72,15 +72,23 @@ struct PlaybackRequest: Identifiable {
 @MainActor
 final class AppModel: ObservableObject {
     @Published var theme: AppTheme { didSet { UserDefaults.standard.set(theme.rawValue, forKey: "theme") } }
-    /// nil until the user picks a mode, so each layout keeps its natural look.
+    /// nil until the user picks a mode; defaults to following the system appearance.
     @Published var appearanceMode: AppearanceMode? { didSet { UserDefaults.standard.set(appearanceMode?.rawValue, forKey: "appearanceMode") } }
     /// 沉浸暗场's video feed stays dark in every mode, including its status bar and tab bar.
     @Published var feedOnScreen = false
     @Published var autoNext: Bool { didSet { UserDefaults.standard.set(autoNext, forKey: "autoNext") } }
+    @Published var automaticPictureInPicture: Bool { didSet { UserDefaults.standard.set(automaticPictureInPicture, forKey: "automaticPictureInPicture") } }
     @Published var preloadNext: Bool { didSet { UserDefaults.standard.set(preloadNext, forKey: "preloadNext") } }
     @Published var speed: Float { didSet { UserDefaults.standard.set(speed, forKey: "speed") } }
+    @Published var playbackQuality: String {
+        didSet {
+            let normalized = PlaybackQuality.normalize(playbackQuality)
+            if normalized != playbackQuality { playbackQuality = normalized; return }
+            UserDefaults.standard.set(normalized, forKey: "playbackQuality")
+        }
+    }
     /// 弹幕参数快照；每一项落盘一次，键名与 Android 端保持同一语义（coverage 用千分数）。
-    @Published var danmaku: DanmakuSettings { didSet { Self.storeDanmaku(danmaku) } }
+    @Published var danmaku: DanmakuSettings { didSet { danmaku.store(in: .standard) } }
     @Published var tab = 0
     @Published var systemDark = UITraitCollection.current.userInterfaceStyle == .dark
     @Published var playback: PlaybackRequest?
@@ -88,7 +96,7 @@ final class AppModel: ObservableObject {
     @Published var openError: String?
     private var openTask: Task<Void, Never>?
     let library = LibraryStore.shared
-    var currentMode: AppearanceMode { appearanceMode ?? (theme.defaultDark ? .dark : .light) }
+    var currentMode: AppearanceMode { appearanceMode ?? .system }
     private var modeDark: Bool {
         switch currentMode { case .system: return systemDark; case .light: return false; case .dark: return true }
     }
@@ -119,52 +127,39 @@ final class AppModel: ObservableObject {
 
     init() {
         let defaults = UserDefaults.standard
-        theme = AppTheme(rawValue: defaults.string(forKey: "theme") ?? "warm") ?? .warm
+        theme = AppTheme(rawValue: defaults.string(forKey: "theme") ?? AppTheme.immersive.rawValue) ?? .immersive
         // The old switch 深色模式时自动切换 meant following the system.
         appearanceMode = defaults.string(forKey: "appearanceMode").flatMap(AppearanceMode.init) ?? (defaults.bool(forKey: "followSystemDark") ? .system : nil)
         autoNext = defaults.object(forKey: "autoNext") as? Bool ?? true
+        automaticPictureInPicture = defaults.bool(forKey: "automaticPictureInPicture")
         preloadNext = defaults.object(forKey: "preloadNext") as? Bool ?? false
         let saved = defaults.float(forKey: "speed")
-        speed = [Float(0.5), 0.75, 1, 1.25, 1.5, 2].contains(saved) ? saved : 1
-        danmaku = Self.loadDanmaku(defaults).normalized()
-    }
-
-    private static func loadDanmaku(_ defaults: UserDefaults) -> DanmakuSettings {
-        let permille = defaults.integer(forKey: "danmaku_coverage_permille")
-        return DanmakuSettings(
-            enabled: defaults.object(forKey: "danmaku_enabled") as? Bool ?? true,
-            coverage: permille > 0 ? DanmakuPrefs.coverageFromPermille(permille) : DanmakuPrefs.coverageDefault,
-            font: DanmakuPrefs.font(defaults.integer(forKey: "danmaku_font")),
-            opacity: DanmakuPrefs.opacity(defaults.integer(forKey: "danmaku_opacity")),
-            effect: DanmakuPrefs.effect(defaults.integer(forKey: "danmaku_effect")),
-            speed: DanmakuPrefs.speed(defaults.integer(forKey: "danmaku_speed")))
-    }
-
-    private static func storeDanmaku(_ next: DanmakuSettings) {
-        let defaults = UserDefaults.standard
-        let normalized = next.normalized()
-        defaults.set(normalized.enabled, forKey: "danmaku_enabled")
-        defaults.set(DanmakuPrefs.coveragePermille(normalized.coverage), forKey: "danmaku_coverage_permille")
-        defaults.set(normalized.font, forKey: "danmaku_font")
-        defaults.set(normalized.opacity, forKey: "danmaku_opacity")
-        defaults.set(normalized.effect, forKey: "danmaku_effect")
-        defaults.set(normalized.speed, forKey: "danmaku_speed")
+        speed = PlaybackSpeed.normalize(saved)
+        playbackQuality = PlaybackQuality.normalize(defaults.string(forKey: "playbackQuality"))
+        danmaku = DanmakuSettings.load(from: defaults)
     }
 
     /// Stores every danmaku preference at once; values are clamped before they reach disk.
     func setDanmaku(_ next: DanmakuSettings) { danmaku = next.normalized() }
 
-    func play(_ detail: DramaDetail, index: Int? = nil, resume: LibraryEntry? = nil) {
-        guard !detail.episodes.isEmpty else { openError = "这部剧暂时没有可播放剧集。"; return }
-        let entry = resume ?? library.progress(for: detail.drama.id)
-        let selected = index ?? entry.flatMap { entry in detail.episodes.firstIndex { $0.id == entry.episodeID } ?? detail.episodes.firstIndex { $0.index == entry.episodeIndex } } ?? 0
-        let bounded = min(max(selected, 0), detail.episodes.count - 1)
-        let savedPosition = entry.map { ($0.episodeID == detail.episodes[bounded].id || $0.episodeIndex == detail.episodes[bounded].index) ? $0.position : 0 } ?? 0
-        playback = PlaybackRequest(detail: detail, index: bounded, position: savedPosition, recordsLocalHistory: resume == nil)
+    func progress(for id: String) -> LibraryEntry? {
+        let account = AccountService.shared
+        return library.visibleHistory(owner: account.historyOwner, cloud: account.history).first { $0.id == id }
+            ?? library.favorites.first { $0.id == id }
     }
 
-    func play(_ drama: Drama) {
+    func play(_ detail: DramaDetail, index: Int? = nil, resume: LibraryEntry? = nil, recordsLocalHistory: Bool? = nil) {
+        guard !detail.episodes.isEmpty else { openError = "这部剧暂时没有可播放剧集。"; return }
+        let entry = resume ?? progress(for: detail.drama.id)
+        let selected = index ?? entry?.resumeIndex(in: detail.episodes) ?? 0
+        let bounded = min(max(selected, 0), detail.episodes.count - 1)
+        let savedPosition = entry.map { !$0.completed && ($0.episodeID == detail.episodes[bounded].id || $0.episodeIndex == detail.episodes[bounded].index) ? $0.position : 0 } ?? 0
+        playback = PlaybackRequest(detail: detail, index: bounded, position: savedPosition, recordsLocalHistory: recordsLocalHistory ?? (resume == nil))
+    }
+
+    func play(_ drama: Drama, resume: LibraryEntry? = nil) {
         openTask?.cancel()
+        let owner = AccountService.shared.historyOwner
         openingDramaID = drama.id
         openTask = Task { [weak self] in
             do {
@@ -172,7 +167,7 @@ final class AppModel: ObservableObject {
                 try Task.checkCancellation()
                 guard let self else { return }
                 self.openingDramaID = nil
-                self.play(detail)
+                if AccountService.shared.historyOwner == owner { self.play(detail, resume: resume, recordsLocalHistory: true) }
             } catch is CancellationError { }
             catch { self?.openingDramaID = nil; self?.openError = friendlyError(error) }
         }
@@ -250,4 +245,13 @@ func timeLabel(_ seconds: Double) -> String {
     guard seconds.isFinite else { return "00:00" }
     let value = max(0, Int(seconds))
     return String(format: "%02d:%02d", value / 60, value % 60)
+}
+
+extension LibraryEntry {
+    var progressLabel: String? {
+        guard !episodeID.isEmpty, episodeIndex > 0 else { return nil }
+        if seriesCompleted { return "全剧已看完" }
+        if completed { return "第 \(episodeIndex) 集已看完 · 接着看下一集" }
+        return "第 \(episodeIndex) 集 · \(timeLabel(position))"
+    }
 }

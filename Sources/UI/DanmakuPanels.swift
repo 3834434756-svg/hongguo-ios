@@ -31,13 +31,16 @@ struct DanmakuControl: View {
     }
 }
 
-/// 参数面板。开关独占最上一行，往下五行都是「左边名称、右边一整条分段按钮」，
-/// 整个面板内容一屏放得下，不用滚动也不用滑杆。
+/// 弹幕设置在窄屏和横屏时也可以滚动访问。
 struct DanmakuSettingsPanel: View {
     @ObservedObject var model: AppModel
     private var settings: DanmakuSettings { model.danmaku }
 
     var body: some View {
+        ScrollView { options }.scrollBounceBehavior(.basedOnSize)
+    }
+
+    private var options: some View {
         VStack(alignment: .leading, spacing: 9) {
             HStack {
                 Text("弹幕").font(.headline).foregroundStyle(.white)
@@ -59,6 +62,9 @@ struct DanmakuSettingsPanel: View {
             }
             DanmakuChoiceRow(label: "文字效果", labels: DanmakuPrefs.effectLabels, selected: settings.effect, enabled: settings.enabled) {
                 model.setDanmaku(settings.copy(effect: $0))
+            }
+            DanmakuChoiceRow(label: "弹幕密度", labels: DanmakuPrefs.densityLabels, selected: settings.density, enabled: settings.enabled) {
+                model.setDanmaku(settings.copy(density: $0))
             }
             DanmakuChoiceRow(label: "移动速度", labels: DanmakuPrefs.speedLabels, selected: settings.speed, enabled: settings.enabled) {
                 model.setDanmaku(settings.copy(speed: $0))
@@ -115,9 +121,9 @@ private struct DanmakuChoiceRow: View {
 }
 
 private extension DanmakuSettings {
-    func copy(enabled: Bool? = nil, coverage: Int? = nil, font: Int? = nil, opacity: Int? = nil, effect: Int? = nil, speed: Int? = nil) -> DanmakuSettings {
+    func copy(enabled: Bool? = nil, coverage: Int? = nil, font: Int? = nil, opacity: Int? = nil, effect: Int? = nil, speed: Int? = nil, density: Int? = nil) -> DanmakuSettings {
         DanmakuSettings(enabled: enabled ?? self.enabled, coverage: coverage ?? self.coverage, font: font ?? self.font,
-                        opacity: opacity ?? self.opacity, effect: effect ?? self.effect, speed: speed ?? self.speed)
+                        opacity: opacity ?? self.opacity, effect: effect ?? self.effect, speed: speed ?? self.speed, density: density ?? self.density)
     }
 }
 

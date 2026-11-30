@@ -18,7 +18,7 @@ private func fixtureEpisode(_ number: Int = 1) -> Episode {
 }
 
 @main struct LibrarySelfTest {
-    @MainActor static func main() {
+    @MainActor static func main() async {
         do {
             if CommandLine.arguments.count == 3, CommandLine.arguments[1] == "--read-persistence" {
                 try checkChildPersistence(directory: URL(fileURLWithPath: CommandLine.arguments[2], isDirectory: true))
@@ -29,10 +29,13 @@ private func fixtureEpisode(_ number: Int = 1) -> Episode {
             defer { try? FileManager.default.removeItem(at: root) }
             try persistenceAndRealProgress(root.appendingPathComponent("persistence"))
             try listIndependenceAndLateCallbacks(root.appendingPathComponent("independence"))
+            try completionAndAccounts(root.appendingPathComponent("scoped"))
+            print("PASS: Completed-episode resume, finale replay, legacy history decoding, account isolation, local-only removal and merged favorites.")
             try boundedLists(root.appendingPathComponent("bounded"))
             try corruptFiles(root.appendingPathComponent("corrupt"))
             try cryptoVectorsAndRoundTrips()
-            print("PASS: LibraryStore record/update and cross-process persistence; deleted/cleared history and favorites stay deleted after stale position callbacks; independent lists; 200-item bounds; corrupt files remain intact without crash; NIST AES-CTR/CBC vectors; CBC and gzip round trips.")
+            try await cacheStorageChecks(root.appendingPathComponent("cache-storage"))
+            print("PASS: LibraryStore record/update and cross-process persistence; deleted/cleared history and favorites stay deleted after stale position callbacks; independent lists; 200-item bounds; corrupt files remain intact without crash; NIST AES-CTR/CBC vectors; CBC and gzip round trips; CacheStorage measurement/cleanup/symlink safety.")
         } catch {
             print("FAIL: \(error)")
             exit(1)
@@ -106,6 +109,51 @@ private func fixtureEpisode(_ number: Int = 1) -> Episode {
         let restarted = LibraryStore(directory: root)
         try expect(restarted.history.isEmpty && restarted.favorites.isEmpty, "Cleared lists must remain empty after callbacks, flush and restart")
         try expect(restarted.progress(for: a.id) == nil, "Removed entry must not be available through progress fallback")
+    }
+
+    @MainActor private static func completionAndAccounts(_ root: URL) throws {
+        let library = LibraryStore(directory: root)
+        let drama = fixtureDrama(21), secondDrama = fixtureDrama(22)
+        let episodes = (1...12).map(fixtureEpisode)
+        let episode = episodes[2]
+        library.record(drama: drama, episode: episode, position: 45)
+        let guest = library.history[0]
+        var legacy = try JSONSerialization.jsonObject(with: JSONEncoder().encode(guest)) as! [String: Any]
+        legacy.removeValue(forKey: "completed")
+        let decoded = try JSONDecoder().decode(LibraryEntry.self, from: JSONSerialization.data(withJSONObject: legacy))
+        try expect(!decoded.completed && decoded.resumeIndex(in: episodes) == 2, "Existing history must keep its episode")
+
+        let account = library.historyStore(for: "A")
+        account.record(drama: drama, episode: episode, position: 30)
+        account.updatePosition(dramaID: drama.id, episodeID: episode.id, position: 0, completed: true)
+        account.updatePosition(dramaID: drama.id, episodeID: episode.id, position: 49)
+        account.flush()
+        let completed = account.history[0]
+        try expect(completed.completed && completed.position == 0 && completed.resumeIndex(in: episodes) == 3, "Re-open a completed episode at its successor")
+        try expect(library.visibleHistory(owner: "A", cloud: [guest]) == [completed], "Account, guest and cloud copies should merge")
+        try expect(library.visibleHistory(owner: "B", cloud: []) == [guest], "Account A progress leaked into B")
+        try expect(library.visibleHistory(owner: nil, cloud: [completed]) == [guest], "Guest saw account progress")
+        library.removeFromVisibleHistory(completed, owner: "A")
+        let restart = LibraryStore(directory: root)
+        try expect(restart.visibleHistory(owner: "A", cloud: [guest]).isEmpty, "A refreshed cloud snapshot resurrected removed history")
+        try expect(restart.visibleHistory(owner: "B", cloud: [guest]) == [guest], "Removing from A affected B")
+        let reopened = restart.historyStore(for: "A")
+        reopened.record(drama: drama, episode: episodes[11], position: 15)
+        reopened.updatePosition(dramaID: drama.id, episodeID: episodes[11].id, position: 0, completed: true)
+        reopened.flush()
+        let latest = restart.visibleHistory(owner: "A", cloud: [guest])
+        try expect(latest.count == 1 && latest[0].seriesCompleted && latest[0].resumeIndex(in: episodes) == 11, "Rewatching a removed series must allow completion of the finale")
+        var future = guest
+        future.updatedAt = Date().addingTimeInterval(600)
+        restart.clearVisibleHistory([future], owner: "A")
+        try expect(restart.visibleHistory(owner: "A", cloud: [future]).isEmpty, "A future dated deleted item reappeared")
+        future.updatedAt = future.updatedAt.addingTimeInterval(1)
+        try expect(restart.visibleHistory(owner: "A", cloud: [future]) == [future], "A newer observation should become visible")
+        restart.toggleFavorite(drama)
+        let favorites = restart.visibleFavorites(cloud: [drama, secondDrama], progress: [completed])
+        try expect(favorites.map(\.id) == [drama.id, secondDrama.id] && favorites[0].completed, "Favorite sources should deduplicate and use watch progress")
+        restart.removeFavorite(id: drama.id)
+        try expect(restart.visibleFavorites(cloud: [drama], progress: []).first?.id == drama.id, "Removing a local favorite must preserve the account copy")
     }
 
     @MainActor private static func boundedLists(_ root: URL) throws {
@@ -221,5 +269,82 @@ private func fixtureEpisode(_ number: Int = 1) -> Episode {
             } while status != Z_STREAM_END
             return output
         }
+    }
+
+    private static func cacheStorageChecks(_ root: URL) async throws {
+        try expect(CacheStorage.formatBytes(-10) == "0 B", "Negative bytes must clamp to 0 B")
+        try expect(CacheStorage.formatBytes(0) == "0 B", "0 bytes formatting")
+        try expect(CacheStorage.formatBytes(512) == "512 B", "Sub-KB formatting")
+        try expect(CacheStorage.formatBytes(4096) == "4 KB", "KB formatting")
+        try expect(CacheStorage.formatBytes(1_572_864) == "1.5 MB", "MB formatting")
+        try expect(CacheStorage.formatBytes(2_147_483_648) == "2.00 GB", "GB formatting")
+
+        let fm = FileManager.default
+        let updatesDir = root.appendingPathComponent("updates", isDirectory: true)
+        let nestedDir = updatesDir.appendingPathComponent("nested", isDirectory: true)
+        let externalDir = root.appendingPathComponent("external", isDirectory: true)
+        try fm.createDirectory(at: nestedDir, withIntermediateDirectories: true)
+        try fm.createDirectory(at: externalDir, withIntermediateDirectories: true)
+
+        let ipaFile = updatesDir.appendingPathComponent("Hongguo-unsigned.ipa")
+        let nestedFile = nestedDir.appendingPathComponent("part.bin")
+        let externalSentinel = externalDir.appendingPathComponent("sentinel.txt")
+        let symlink = updatesDir.appendingPathComponent("escape-link")
+        try Data(repeating: 1, count: 1200).write(to: ipaFile)
+        try Data(repeating: 2, count: 800).write(to: nestedFile)
+        try Data("keep-me".utf8).write(to: externalSentinel)
+        try fm.createSymbolicLink(at: symlink, withDestinationURL: externalDir)
+
+        try expect(CacheStorage.directorySize(at: updatesDir) == 2000, "directorySize must sum nested files and ignore symlinks")
+
+        var mediaBytes: Int64 = 5000
+        var imageBytes: Int64 = 3000
+
+        let initial = await CacheStorage.measure(
+            measureMedia: { mediaBytes },
+            measureImage: { imageBytes },
+            updatesDirectory: updatesDir
+        )
+        try expect(initial == CacheSnapshot(mediaBytes: 5000, imageBytes: 3000, updatesBytes: 2000) && initial.totalBytes == 10000,
+                   "Initial CacheSnapshot mismatch")
+
+        // Downloading guard: clearing updates while allowUpdatesCleanup == false must preserve updatesDir.
+        let skipped = try await CacheStorage.clear(
+            .updates,
+            allowUpdatesCleanup: false,
+            clearMedia: { mediaBytes = 0 },
+            clearImage: { imageBytes = 0 },
+            updatesDirectory: updatesDir,
+            measureMedia: { mediaBytes },
+            measureImage: { imageBytes }
+        )
+        try expect(skipped.updatesBytes == 2000 && fm.fileExists(atPath: ipaFile.path),
+                   "Updates cleanup must be skipped when downloading")
+
+        // clearAll with allowUpdatesCleanup == false must clear media and image while skipping updates.
+        let partialAll = try await CacheStorage.clearAll(
+            allowUpdatesCleanup: false,
+            clearMedia: { mediaBytes = 0 },
+            clearImage: { imageBytes = 0 },
+            updatesDirectory: updatesDir,
+            measureMedia: { mediaBytes },
+            measureImage: { imageBytes }
+        )
+        try expect(partialAll == CacheSnapshot(mediaBytes: 0, imageBytes: 0, updatesBytes: 2000),
+                   "clearAll(allowUpdatesCleanup: false) must leave updates untouched")
+
+        // Clearing updates when allowed must remove children and symlink without touching external target.
+        let finalSnapshot = try await CacheStorage.clear(
+            .updates,
+            allowUpdatesCleanup: true,
+            clearMedia: { mediaBytes = 0 },
+            clearImage: { imageBytes = 0 },
+            updatesDirectory: updatesDir,
+            measureMedia: { mediaBytes },
+            measureImage: { imageBytes }
+        )
+        try expect(finalSnapshot.totalBytes == 0, "All categories must report 0 after updates cleanup")
+        try expect(fm.fileExists(atPath: updatesDir.path), "Cache root directory itself must remain")
+        try expect(fm.fileExists(atPath: externalSentinel.path), "Symlink target outside cache dir must never be deleted")
     }
 }

@@ -22,12 +22,19 @@ final class UpdateService: ObservableObject {
     @Published private(set) var usedRoute: UpdateRoute?
     private var operation: Task<Void, Never>?
     private var generation = UUID()
+    static var cacheDirectory: URL { CacheStorage.defaultUpdatesDirectory }
     private let directory: URL
     let currentVersion: String
     let currentBuild: Int
     let systemVersion: String
 
     var busy: Bool { phase == .checking || phase == .downloading }
+    var hasPendingUpdate: Bool {
+        guard let manifest else { return false }
+        return UpdateRules.isNewer(version: manifest.version, build: manifest.build, currentVersion: currentVersion, currentBuild: currentBuild)
+            && UpdateRules.supports(manifest.minimumOSVersion, systemVersion: systemVersion)
+            && (phase == .available || phase == .downloading || phase == .ready)
+    }
     var canDownload: Bool {
         guard let manifest else { return false }
         return !busy && verifiedFile == nil && UpdateRules.isNewer(version: manifest.version, build: manifest.build, currentVersion: currentVersion, currentBuild: currentBuild)
@@ -40,7 +47,7 @@ final class UpdateService: ObservableObject {
         systemVersion = "\(version.majorVersion).\(version.minorVersion).\(version.patchVersion)"
         route = UpdateRoute(rawValue: UserDefaults.standard.string(forKey: "updates.route") ?? "automatic") ?? .automatic
         checksOnLaunch = UserDefaults.standard.object(forKey: "updates.checkOnLaunch") as? Bool ?? true
-        directory = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0].appendingPathComponent("HongguoUpdates-v1", isDirectory: true)
+        directory = Self.cacheDirectory
         // The updater owns this folder; partial or previous-launch downloads are never offered as verified.
         if let files = try? FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil) {
             for file in files { try? FileManager.default.removeItem(at: file) }
@@ -139,7 +146,9 @@ final class UpdateService: ObservableObject {
         progress = 0; receivedBytes = 0; message = "已取消。未完成的下载文件会被清理。"
     }
     func discardFile() {
+        guard phase != .downloading else { return }
         if let verifiedFile { try? FileManager.default.removeItem(at: verifiedFile) }
+        CacheStorage.deleteChildren(of: directory)
         verifiedFile = nil
         if phase == .ready { phase = .available; message = "已清理更新安装包。" }
     }

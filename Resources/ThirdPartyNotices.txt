@@ -102,3 +102,11 @@ Public guest episode playback (2026-11-23)
   https://github.com/jackotom/hongguo-drama/blob/8d14d07b3aaf99ecbe6b3ecb8ba2d0308261845d/src/native/hongguo.js
 - The iOS implementation checks the public episode page's guest availability and
   declared duration before accepting complete media through the native player.
+
+Playback comments and public catalog (2026-11-27)
+
+- The iOS density settings, high-like badges and emoji mappings follow hongguo-android PR #16 (GPL-3.0-only), extending its PR #13 port from jycao2/hongguoTV.
+  https://github.com/OOIUa/hongguo-android/pull/16
+  https://github.com/jycao2/hongguoTV/tree/09019a35691fcbf054217eb7fcf039c7a8dc25e7
+- Actor rankings and read-only series reviews follow the response formats used by hongguo-android v0.8.2 (GPL-3.0-only).
+  https://github.com/OOIUa/hongguo-android/tree/v0.8.2/app/src/main/java/com/hongguo/android

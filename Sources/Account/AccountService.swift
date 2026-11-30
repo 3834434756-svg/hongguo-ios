@@ -135,6 +135,8 @@ final class AccountService: ObservableObject {
     @Published private(set) var stats: AccountStats?
     @Published private(set) var listErrors: [String] = []
     @Published private(set) var pendingFavorites = Set<String>()
+    @Published private(set) var pendingProgressCount = 0
+    @Published private(set) var lastSyncAt: Date?
     @Published var progressUploadsEnabled = UserDefaults.standard.bool(forKey: "account.progressUploadsEnabled") {
         didSet {
             UserDefaults.standard.set(progressUploadsEnabled, forKey: "account.progressUploadsEnabled")
@@ -144,7 +146,9 @@ final class AccountService: ObservableObject {
     private var credentials: AccountCredentials?
     private(set) var profileID = ""
     private var generation = UUID()
-    private var pendingProgress = [String:CloudProgressUpload]()
+    private var pendingProgress = [String:CloudProgressUpload]() {
+        didSet { pendingProgressCount = pendingProgress.count }
+    }
     private var uploadTask: Task<Void,Never>?
     private var uploadEpoch = UUID()
     private var uploadWaiting = false
@@ -159,12 +163,22 @@ final class AccountService: ObservableObject {
                 avatarURL = snapshot.avatarURL.flatMap(AccountRules.safeImageURL) ?? ""
                 favorites = snapshot.favorites; history = snapshot.history; reservations = snapshot.reservations; likes = snapshot.likes ?? []
                 if progressUploadsEnabled { for entry in snapshot.pendingProgress ?? [] { pendingProgress[entry.drama.id] = entry } }
+                pendingProgressCount = pendingProgress.count
                 state = "登录态待验证"
             }
         } catch { message = "账号缓存暂时无法读取，可重新登录；本机片单不受影响。" }
     }
     var hasCredentials: Bool { credentials != nil }
     var playbackToken: UUID { generation }
+    var historyOwner: String? { authenticated && !profileID.isEmpty ? profileID : nil }
+    var statusPill: String {
+        if authenticated { return progressUploadsEnabled ? "同步已开" : "已登录" }
+        if busy { return "确认中" }
+        if hasCredentials { return state.contains("官网已登录") ? "待连接" : "待验证" }
+        return "未登录"
+    }
+    func clearMessage() { message = nil }
+    func flushPendingUploads() { scheduleUploads(force: true) }
 
     func importCookie(_ cookie: String, source: String = "WEBSITE", deviceID: String = "", installID: String = "") async {
         guard !busy else { return }
@@ -179,7 +193,7 @@ final class AccountService: ObservableObject {
         AccountTransport.shared.cancelAndReset()
         cancelUploads(); pendingProgress = [:]
         generation = UUID(); authenticated = false
-        profileID = ""; nickname = ""; avatarURL = ""; favorites = []; history = []; reservations = []; likes = []; stats = nil; pendingFavorites = []
+        profileID = ""; nickname = ""; avatarURL = ""; favorites = []; history = []; reservations = []; likes = []; stats = nil; pendingFavorites = []; lastSyncAt = nil
         credentials = AccountCredentials(cookie: cookie, source: source, deviceID: deviceID, installID: installID)
         await verify()
     }
@@ -249,7 +263,7 @@ final class AccountService: ObservableObject {
         AccountTransport.shared.cancelAndReset()
         generation = UUID(); credentials = nil; profileID = ""; nickname = ""; avatarURL = ""
         authenticated = false; busy = false; state = "未登录"
-        favorites = []; history = []; reservations = []; likes = []; stats = nil; listErrors = []; pendingFavorites = []
+        favorites = []; history = []; reservations = []; likes = []; stats = nil; listErrors = []; pendingFavorites = []; lastSyncAt = nil
         do { try AccountVault.clear(); message = nil } catch { message = "账号已退出，但本机加密缓存清理失败，请重试退出。" }
     }
 
@@ -296,16 +310,20 @@ final class AccountService: ObservableObject {
         }
         // Optional counters: a failure simply leaves them out.
         if let (raw,_) = try? await appJSON(candidate, path: "/reading/user/basic_info/get/v1/"), ticket == generation { stats = AccountRules.stats(raw) }
-        if ticket == generation { try? persist(); scheduleUploads(force: false) }
+        if ticket == generation {
+            if listErrors.isEmpty { lastSyncAt = Date() }
+            try? persist(); scheduleUploads(force: false)
+        }
     }
 
     /// Whose 猜你喜欢 a new round shows: the verified app account's session, or nil for the anonymous feed.
     var guessOwner: UUID? { authenticated && credentials != nil ? generation : nil }
     var guessHistoryKey: String { authenticated && !profileID.isEmpty ? "account:" + profileID : "anonymous" }
 
-    /// One 猜你喜欢 batch. A non-nil owner carries that account's login cookie only while the same login session
-    /// is still active, so an old round's pagination never mixes into a new account.
-    func guessBatch(owner: UUID?, cursor: GuessCursor) async throws -> GuessBatch {
+    /// One 猜你喜欢 batch, or the continuation-first form when `direct` is set. A non-nil owner carries that account's
+    /// login cookie only while the same login session is still active, so an old round's pagination never mixes into a
+    /// new account.
+    func guessBatch(owner: UUID?, cursor: GuessCursor, direct: Bool = false) async throws -> GuessBatch {
         var account: GuessAccount?
         if let owner {
             guard owner == generation, authenticated, let candidate = credentials else { throw HGError.message("账号已变化，请刷新猜你喜欢") }
@@ -314,7 +332,8 @@ final class AccountService: ObservableObject {
         let session = self.session
         return try await GuessFeed.batch(account: account, cursor: cursor,
                                          identity: { try await GuessIdentity.shared.identity(session: session) },
-                                         forget: { await GuessIdentity.shared.forget($0) }) { request in
+                                         forget: { await GuessIdentity.shared.forget($0) },
+                                         directFlow: direct ? GuessFeed.directFlow : nil) { request in
             let (bytes, response) = try await session.data(for: request)
             try Task.checkCancellation()
             if let owner, owner != generation { throw CancellationError() }
@@ -384,6 +403,7 @@ final class AccountService: ObservableObject {
                     _ = try await self.appJSON(candidate, path:"/reading/bookapi/read_progress/upload/v1/", body:ProtocolJSON.data(["books":[record],"write_mode":1]))
                     guard ticket == self.generation, epoch == self.uploadEpoch, self.authenticated else { return }
                     if self.pendingProgress[entry.drama.id]?.revision == entry.revision { self.pendingProgress.removeValue(forKey: entry.drama.id) }
+                    self.lastSyncAt = Date()
                     try self.persist()
                 } catch {
                     failed = true
@@ -668,7 +688,7 @@ final class AccountService: ObservableObject {
         cancelUploads(); pendingProgress = [:]
         generation = UUID(); AccountTransport.shared.cancelAndReset()
         credentials = nil; authenticated = false; busy = false; state = "登录已过期"
-        nickname = ""; avatarURL = ""; profileID = ""; favorites = []; history = []; reservations = []; likes = []; stats = nil; pendingFavorites = []
+        nickname = ""; avatarURL = ""; profileID = ""; favorites = []; history = []; reservations = []; likes = []; stats = nil; pendingFavorites = []; lastSyncAt = nil
         message = "登录会话已失效，请重新登录。"
         try? AccountVault.clear()
     }

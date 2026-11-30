@@ -16,6 +16,7 @@ final class PlayerSurface: NSObject, ObservableObject, AVPictureInPictureControl
     var closedInBackground: (() -> Void)?
     private var pip: AVPictureInPictureController?
     private var observations: [NSKeyValueObservation] = []
+    private var automaticPiPSubscription: AnyCancellable?
     private var playerSubscription: AnyCancellable?
     private weak var session: PlayerSession?
 
@@ -31,15 +32,18 @@ final class PlayerSurface: NSObject, ObservableObject, AVPictureInPictureControl
         guard self.session !== session else { return }
         self.session = session
         playerSubscription = session.$player.sink { [weak self] player in self?.view.playerLayer.player = player }
-        observations = [view.playerLayer.observe(\.isReadyForDisplay, options: [.new]) { [weak self] layer, _ in
-            guard layer.isReadyForDisplay else { return }
-            Task { @MainActor in guard let self, let session = self.session else { return }; session.firstFrame(ticket: session.playID) }
+        observations = [view.playerLayer.observe(\.isReadyForDisplay, options: [.initial, .new]) { [weak self] _, _ in
+            Task { @MainActor in
+                guard let self, let session = self.session else { return }
+                let ready = self.view.playerLayer.isReadyForDisplay && session.player === self.view.playerLayer.player
+                session.surfaceDisplayChanged(ready)
+            }
         }]
         guard pip == nil, pipSupported, let controller = AVPictureInPictureController(playerLayer: view.playerLayer) else { return }
         controller.delegate = self
-        // Leaving the app while an episode plays continues it in the small window. Users can turn this off in
-        // the system's 画中画 settings.
-        controller.canStartPictureInPictureAutomaticallyFromInline = true
+        automaticPiPSubscription = session.app.$automaticPictureInPicture.sink { [weak controller] enabled in
+            controller?.canStartPictureInPictureAutomaticallyFromInline = enabled
+        }
         pip = controller
         observations.append(controller.observe(\.isPictureInPicturePossible, options: [.initial, .new]) { [weak self] controller, _ in
             let possible = controller.isPictureInPicturePossible
@@ -50,7 +54,7 @@ final class PlayerSurface: NSObject, ObservableObject, AVPictureInPictureControl
     func unbind() {
         pip?.stopPictureInPicture()
         pip?.delegate = nil; pip = nil
-        observations.removeAll(); playerSubscription = nil
+        observations.removeAll(); playerSubscription = nil; automaticPiPSubscription = nil
         view.playerLayer.player = nil
         pipActive = false; pipStarting = false; pipPossible = false; session = nil
     }

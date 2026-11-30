@@ -201,7 +201,15 @@ actor DramaAPI {
             }.sorted { $0.index < $1.index }
             guard !episodes.isEmpty else { throw HGError.message("暂未取得分集列表") }
             let updated = Drama(id: drama.id, title: firstText(video["series_title"], drama.title), coverURL: cleanURL(firstText(video["series_cover"], drama.coverURL)), summary: intro.isEmpty ? drama.summary : intro, episodeCount: max(episodes.count, ProtocolJSON.integer(video["episode_cnt"])))
-            let result = DramaDetail(drama: updated, episodes: episodes, cast: castMembers(video)); cacheDetail(result); return result
+            let result = DramaDetail(
+                drama: updated,
+                episodes: episodes,
+                cast: castMembers(video),
+                hotScore: max(0, ProtocolJSON.int64(video["hot_score"])),
+                heatText: Self.heatText(from: video),
+                favorites: max(0, ProtocolJSON.int64(video["followed_cnt"]))
+            )
+            cacheDetail(result); return result
         } catch {
             try Task.checkCancellation()
             if let result = try? await webDetail(drama) { cacheDetail(result); return result }
@@ -244,8 +252,9 @@ actor DramaAPI {
         throw failure
     }
 
-    func track(episodeID: String, seriesID: String? = nil) async throws -> VideoTrack {
+    func track(episodeID: String, seriesID: String? = nil, quality: String = "") async throws -> VideoTrack {
         guard ProtocolJSON.identifier(episodeID) != nil else { throw HGError.message("分集编号无效") }
+        let requestedQuality = PlaybackQuality.normalize(quality)
         // device_level=3 makes the server ship some episodes' 360P–720P as undecodable bytevc2, leaving only
         // 1080P; level 1 serves normal episodes the same ladder (synchronized from hongguoTV 0.1.12).
         let biz: [String: Any] = ["detail_page_version":0,"device_level":1,"disable_digg_stat":false,"need_all_video_definition":true,
@@ -266,7 +275,7 @@ actor DramaAPI {
                 },
                 use: { model in
                     guard !model.isEmpty else { throw HGError.message("服务暂未返回当前分集片源") }
-                    return try await self.modelTrack(model)
+                    return try await self.modelTrack(model, quality: requestedQuality)
                 })
         }
     }
@@ -298,38 +307,38 @@ actor DramaAPI {
     /// Picks a track from a playback model. Inline rows with neither a key nor a declared encryption state may use the
     /// model's fallback_api, whose answer must separately match id, full duration, quality and encryption
     /// (synchronized from hongguo-drama 5.5).
-    func modelTrack(_ model: [String: Any], readFallback: (@Sendable (String) async throws -> [String: Any])? = nil) async throws -> VideoTrack {
+    func modelTrack(_ model: [String: Any], quality: String = "", readFallback: (@Sendable (String) async throws -> [String: Any])? = nil) async throws -> VideoTrack {
         let read: @Sendable (String) async throws -> [String: Any] = readFallback ?? { [self] in try await request(url: try await checkedFallback($0), body: nil, headers: ["User-Agent":PlaybackRegistration.userAgent]) }
         let address = fallbackURL(model["fallback_api"])
         let inlineRows = (model["video_list"] as? [Any])?.count ?? (model["video_list"] as? [String: Any])?.count ?? 0
         guard inlineRows > 0 else {
-            return try await fallbackTrack(try fallbackInfo(try await read(address)), address: address, read: read)
+            return try await fallbackTrack(try fallbackInfo(try await read(address)), address: address, quality: quality, read: read)
         }
         do {
-            return try selectTrack(model, requireEncryption: true, minimumPixels: 0)
+            return try selectTrack(model, requireEncryption: true, minimumPixels: 0, quality: quality)
         } catch let onlyByteVC2 as ByteVC2Only {
             // Inline rows are all ByteVC2: the fallback model, and its compatibility request, may still carry HEVC.
             guard !address.isEmpty else { throw onlyByteVC2 }
             let info = try fallbackInfo(try await read(address))
             try Self.confirmSameVideo(model, info)
-            return try await fallbackTrack(info, address: address, read: read)
+            return try await fallbackTrack(info, address: address, quality: quality, read: read)
         } catch let incomplete as IncompleteEncryption {
             do {
-                return try await verifiedFallback(model, address: address, incomplete: incomplete, read: read)
+                return try await verifiedFallback(model, address: address, incomplete: incomplete, quality: quality, read: read)
             } catch {
                 try Self.checkPlaybackStop(error)
                 // 2026-11-09 (Android issue #3, season 2 episodes 14, 18, …): the server leaves encrypt_info out entirely
                 // for episodes whose media is plain hvc1. When no fallback confirms a source, those undeclared rows play as
                 // plain; ProgressiveSource and MP4Processor.validate(requirePlain:) refuse an index with encv/enca/sinf/senc.
                 // Rows that declare encryption but lack spade_a are still refused.
-                if let plain = try? selectTrack(model, requireEncryption: true, minimumPixels: 0, acceptUndeclared: true) { return plain }
+                if let plain = try? selectTrack(model, requireEncryption: true, minimumPixels: 0, quality: quality, acceptUndeclared: true) { return plain }
                 throw error
             }
         }
     }
 
     /// A fallback for inline rows without encryption metadata must match the model's id, full duration and quality.
-    private func verifiedFallback(_ model: [String: Any], address: String, incomplete: IncompleteEncryption,
+    private func verifiedFallback(_ model: [String: Any], address: String, incomplete: IncompleteEncryption, quality: String,
                                   read: @Sendable (String) async throws -> [String: Any]) async throws -> VideoTrack {
         let id = ProtocolJSON.text(model["video_id"]).trimmingCharacters(in: .whitespacesAndNewlines), duration = Double(ProtocolJSON.text(model["video_duration"])) ?? 0
         guard !id.isEmpty, duration > 0, incomplete.minimumPixels > 0, !address.isEmpty else { throw incomplete }
@@ -337,7 +346,7 @@ actor DramaAPI {
         guard ProtocolJSON.text(info["video_id"]) == id, other > 0, abs(other - duration) <= 0.5 else {
             throw HGError.message("备用片源编号或完整时长无法确认，已停止取址")
         }
-        return try selectTrack(info, requireEncryption: true, minimumPixels: incomplete.minimumPixels)
+        return try selectTrack(info, requireEncryption: true, minimumPixels: incomplete.minimumPixels, quality: quality)
     }
 
     private func checkedFallback(_ address: String) throws -> URL { try checkedURL(address, domains: ["fqnovel.com","snssdk.com"]) }
@@ -354,16 +363,16 @@ actor DramaAPI {
     /// Selects from a fallback model. When every row is ByteVC2, reads the same address again with each compatibility
     /// codec parameter in turn. The parameter names do not guarantee a codec, so each answer is still filtered by its
     /// actual codec and must name the same video and full duration.
-    private func fallbackTrack(_ info: [String: Any], address: String, read: @Sendable (String) async throws -> [String: Any]) async throws -> VideoTrack {
+    private func fallbackTrack(_ info: [String: Any], address: String, quality: String, read: @Sendable (String) async throws -> [String: Any]) async throws -> VideoTrack {
         do {
-            return try selectTrack(info, requireEncryption: false, minimumPixels: 0)
+            return try selectTrack(info, requireEncryption: false, minimumPixels: 0, quality: quality)
         } catch let onlyByteVC2 as ByteVC2Only {
             for query in Self.compatibleCodecQueries {
                 guard let compatible = compatibleFallback(address, codec: query) else { break }
                 do {
                     let other = try fallbackInfo(try await read(compatible))
                     try Self.confirmSameVideo(info, other)
-                    return try selectTrack(other, requireEncryption: false, minimumPixels: 0)
+                    return try selectTrack(other, requireEncryption: false, minimumPixels: 0, quality: quality)
                 } catch {
                     try Self.checkPlaybackStop(error)
                 }
@@ -410,19 +419,42 @@ actor DramaAPI {
 
     /// `acceptUndeclared`: rows whose encrypt_info carries no encrypt flag at all are taken as plain; the media index
     /// is checked separately before playback.
-    private func selectTrack(_ info: [String: Any], requireEncryption: Bool, minimumPixels: Int, acceptUndeclared: Bool = false) throws -> VideoTrack {
+    /// `quality`: 空 / auto / best 时按「H.264 优先、清晰度优先」自动选流；指定如 480p / 720p / 1080p 时
+    /// 优先精确或最接近目标短边像素，等距选更高清，同清晰度按 H.264 优先于 HEVC。
+    private func selectTrack(_ info: [String: Any], requireEncryption: Bool, minimumPixels: Int, quality requestedQuality: String = "", acceptUndeclared: Bool = false) throws -> VideoTrack {
         let rawList = info["video_list"]
         let items = (rawList as? [Any] ?? Array(ProtocolJSON.dictionary(rawList).values)).map { ProtocolJSON.dictionary($0) }
-        let compatible = items.compactMap { item -> (item: [String: Any], rank: Int, pixels: Int, shortSide: Int, quality: String)? in
+        let normalizedQuality = requestedQuality.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let wantPx = (normalizedQuality.isEmpty || normalizedQuality == "auto" || normalizedQuality == "best") ? 0 : PlaybackQuality.pixels(of: normalizedQuality)
+        let compatible = items.compactMap { item -> (item: [String: Any], rank: Int, pixels: Int, shortSide: Int, qualityPixels: Int, quality: String)? in
             let meta = ProtocolJSON.dictionary(item["video_meta"]), codec = firstText(item["codec_type"],meta["codec_type"]).lowercased()
             let rank = ["h264","avc","avc1"].contains(codec) ? 0 : ["hevc","h265","hvc1","hev1","bytevc1"].contains(codec) ? 1 : 2
             guard rank < 2 else { return nil }
             let quality = firstText(item["quality_desc"],item["definition"],meta["definition"],item["height"],item["vheight"])
-            let width = ProtocolJSON.integer(item["vwidth"] ?? item["width"] ?? meta["width"]), height = ProtocolJSON.integer(item["vheight"] ?? item["height"] ?? meta["height"])
-            let shortSide = width > 0 && height > 0 ? min(width,height) : 0
-            let pixels = shortSide > 0 ? shortSide : Int(quality.filter(\.isNumber)) ?? 0
-            return (item,rank,pixels,shortSide,quality)
-        }.sorted { $0.rank == $1.rank ? $0.pixels > $1.pixels : $0.rank < $1.rank }
+            let pairs: [(Int, Int)] = [
+                (ProtocolJSON.integer(item["vwidth"]), ProtocolJSON.integer(item["vheight"])),
+                (ProtocolJSON.integer(item["width"]), ProtocolJSON.integer(item["height"])),
+                (ProtocolJSON.integer(meta["vwidth"]), ProtocolJSON.integer(meta["vheight"])),
+                (ProtocolJSON.integer(meta["width"]), ProtocolJSON.integer(meta["height"])),
+            ]
+            let dimensions = pairs.first { $0.0 > 0 && $0.1 > 0 }
+            let shortSide = dimensions.map { min($0.0, $0.1) } ?? 0
+            let pixels = shortSide > 0 ? shortSide : PlaybackQuality.pixels(of: quality)
+            let explicitDef = firstText(item["definition"], meta["definition"], item["quality_desc"])
+            let parsedDef = explicitDef.range(of: "^[0-9]{2,5}p?$", options: [.regularExpression, .caseInsensitive]) != nil
+                ? PlaybackQuality.pixels(of: explicitDef) : 0
+            let qualityPixels = shortSide > 0 ? shortSide : parsedDef
+            return (item, rank, pixels, shortSide, qualityPixels, quality)
+        }.sorted { a, b in
+            if wantPx > 0 {
+                let aDist = a.qualityPixels > 0 ? abs(a.qualityPixels - wantPx) : Int.max
+                let bDist = b.qualityPixels > 0 ? abs(b.qualityPixels - wantPx) : Int.max
+                if aDist != bDist { return aDist < bDist }
+                if a.qualityPixels != b.qualityPixels { return a.qualityPixels > b.qualityPixels }
+                return a.rank < b.rank
+            }
+            return a.rank == b.rank ? a.pixels > b.pixels : a.rank < b.rank
+        }
         // Only the fallback compatibility requests have been seen to change the codec (see fallbackTrack).
         if compatible.isEmpty, items.contains(where: { ["bytevc2","bvc2"].contains(firstText($0["codec_type"],ProtocolJSON.dictionary($0["video_meta"])["codec_type"]).lowercased()) }) {
             throw ByteVC2Only()
@@ -1019,6 +1051,15 @@ actor DramaAPI {
             "cover":firstText(vdata["cover"],inner["series_cover"]),"series_intro":firstText(inner["series_intro"],vd["series_intro"])])
     }
     private func firstText(_ values: Any?...) -> String { values.map { ProtocolJSON.text($0) }.first { !$0.isEmpty } ?? "" }
+    /// 官方详情把热度文案放在 `series_sub_title_list`，例如「红果热度值8480万」。
+    static func heatText(from video: [String: Any]) -> String {
+        for item in ProtocolJSON.array(video["series_sub_title_list"]) {
+            guard let raw = item as? String else { continue }
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.contains("热度") { return trimmed }
+        }
+        return ""
+    }
     nonisolated private func stripHTML(_ text: String) -> String { text.replacingOccurrences(of: "<[^>]+>", with: "", options: .regularExpression) }
     nonisolated private func cleanURL(_ value: String) -> String { value.replacingOccurrences(of: "\\/", with: "/").replacingOccurrences(of: "\\u002F", with: "/").replacingOccurrences(of: "\\u0026", with: "&").replacingOccurrences(of: "&amp;", with: "&") }
     private static func encode(_ value: String) -> String { value.addingPercentEncoding(withAllowedCharacters: CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_.~")) ?? "" }

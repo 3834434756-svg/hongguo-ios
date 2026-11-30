@@ -40,7 +40,8 @@ final class FeedPreview: ObservableObject {
             do {
                 let detail = try await DramaAPI.shared.detail(drama: drama)
                 guard let first = detail.episodes.first else { throw HGError.message("这部剧暂时没有可播放剧集") }
-                let track = try await DramaAPI.shared.track(episodeID: first.id, seriesID: detail.drama.id)
+                let quality = PlaybackQuality.normalize(UserDefaults.standard.string(forKey: "playbackQuality"))
+                let track = try await DramaAPI.shared.track(episodeID: first.id, seriesID: detail.drama.id, quality: quality)
                 try Task.checkCancellation()
                 let item: AVPlayerItem
                 if let url = try await MediaPreparer.shared.cachedPlayback(track: track, episodeID: first.id) {
