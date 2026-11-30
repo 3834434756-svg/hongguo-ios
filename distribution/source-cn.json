@@ -3,24 +3,24 @@
   "message": "项目维护者发布的未签名 IPA；需要自行签名安装。加速服务由第三方提供。",
   "identifier": "ooiua.hongguo-ios.source-cn",
   "sourceURL": "https://gh-proxy.com/https://raw.githubusercontent.com/OOIUa/hongguo-ios/main/distribution/source-cn.json",
-  "sourceicon": "https://gh-proxy.com/https://raw.githubusercontent.com/OOIUa/hongguo-ios/v0.1.33/distribution/icon.png",
+  "sourceicon": "https://gh-proxy.com/https://raw.githubusercontent.com/OOIUa/hongguo-ios/v0.1.34/distribution/icon.png",
   "apps": [
     {
       "name": "红果独立版",
       "type": "1",
       "bundleIdentifier": "com.ooiua.hongguo.ios",
-      "version": "0.1.33",
-      "build": 34,
+      "version": "0.1.34",
+      "build": 35,
       "minimumOSVersion": "17.0",
-      "versionDate": "2026-11-24T13:26:01Z",
-      "versionDescription": "修复匿名设备未激活且播放请求缺少完整设备信息，导致取源返回空响应、无法起播的问题。\n优化播放请求签名，对齐官方客户端当前的设备信息格式。\n未签名 IPA，需使用本人的证书签名后安装。",
+      "versionDate": "2026-11-30T21:47:31Z",
+      "versionDescription": "新增手动切换播放清晰度与默认清晰度设置，支持自动 / 480p / 720p / 1080p 与缺档就近回退。\n新增 2.5×、3× 倍速、演员榜（剧星榜/星光榜）、剧集评分与剧评、选集正/倒序切换及横屏防误触锁定。\n重构「我的」与「软件设置」四分组原生界面（外观/播放/账号/存储），支持分类缓存统计与一键清理、默认弹幕开关。\n优化沉浸暗场首页点剧名进详情、详情页左右头图与热度/收藏/剧评数据卡、无缝自动连播，并修复弹幕拉取与高赞角标解析。\n未签名 IPA，需使用本人的证书签名后安装。",
       "lock": "0",
-      "downloadURL": "https://gh-proxy.com/https://github.com/OOIUa/hongguo-ios/releases/download/v0.1.33/Hongguo-iOS-0.1.33-unsigned.ipa",
+      "downloadURL": "https://gh-proxy.com/https://github.com/OOIUa/hongguo-ios/releases/download/v0.1.34/Hongguo-iOS-0.1.34-unsigned.ipa",
       "isLanZouCloud": "0",
-      "iconURL": "https://gh-proxy.com/https://raw.githubusercontent.com/OOIUa/hongguo-ios/v0.1.33/distribution/icon.png",
+      "iconURL": "https://gh-proxy.com/https://raw.githubusercontent.com/OOIUa/hongguo-ios/v0.1.34/distribution/icon.png",
       "tintColor": "E8463F",
-      "size": "2107309",
-      "sha256": "2e97d3e3765b99b7c8e34b732c7624306965b9eb6f28d3463dd80c85626d6a4f"
+      "size": "2618523",
+      "sha256": "f2bb8a1e30ab604987df7e653da0b36427e53364b14d234e91090336c22d8e1b"
     }
   ]
 }
