@@ -116,3 +116,6 @@ Playback comments and public catalog (2026-11-27)
 单集请求与片源解析参考 OOIUa/hongguo-android v0.8.5（GPL-3.0-only）和 Amor5207/lvguo-core 1.1.7（GPL-3.0）。本应用沿用已有的本机播放组件。
 https://github.com/OOIUa/hongguo-android/commit/316e5f2
 https://github.com/Amor5207/lvguo-core/commit/59c02cc19c07a6aa740c02cd7a64e213ef75e6c8
+
+单集与批量接口的请求格式、尝试顺序和分集匹配参考 Amor5207/lvguo-core 1.1.9（GPL-3.0）。
+https://github.com/Amor5207/lvguo-core/commit/98e13a601012d70a87ef0aaf409e4c25f727148d

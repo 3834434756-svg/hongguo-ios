@@ -17,7 +17,36 @@ struct RegisteredIdentity: Sendable, Equatable {
     }
 }
 
+extension DramaAPI.PlaybackRefusal {
+    init(registration refusal: Self, status: Int, retryAt: Date?) {
+        self.retryAt = retryAt
+        isBackoff = refusal.isBackoff
+        if status == 429 {
+            errorDescription = "匿名设备注册请求过于频繁（HTTP 429），请稍后重试。"
+        } else {
+            errorDescription = "匿名设备注册失败，" + refusal.localizedDescription
+        }
+    }
+}
+
 enum PlaybackRegistration {
+    struct Cooldown {
+        private var failure: (until: Date, error: Error)?
+
+        mutating func check(now: Date = Date()) throws {
+            if let failure, now < failure.until { throw failure.error }
+            failure = nil
+        }
+
+        mutating func record(_ error: Error, now: Date = Date()) {
+            let refusal = error as? DramaAPI.PlaybackRefusal
+            let until = max(now.addingTimeInterval(10), refusal?.retryAt ?? now)
+            // An overlapping request must not shorten a backoff or erase a refusal.
+            if let failure, failure.until > now, failure.error is DramaAPI.PlaybackRefusal,
+               refusal == nil || until <= failure.until { return }
+            failure = (until, error)
+        }
+    }
     static let salt = Data(hex: "4dd4c2e6b83162090e52b3c7a6733ba41cb2462b829ab58a196b39db57177524f49baf7f08e8d68d26a72e37c1a95a2f1f05a51892aef2949732b62a38aadd58")!
     static let deviceProfile: [String: String] = [
         "ac":"wifi", "channel":"update_64", "aid":"8662", "app_name":"novelread", "version_code":"71332",
@@ -54,18 +83,8 @@ enum PlaybackRegistration {
         let deadline = DramaAPI.playbackDeadline
         let (data, response) = try await session.data(for: DramaAPI.boundedRequest(request, until: deadline))
         try Task.checkCancellation()
-        if deadline != nil, let http = response as? HTTPURLResponse {
-            try DramaAPI.checkPlaybackHTTP(http)
-            try DramaAPI.checkPlaybackBusinessRejection(data)
-        }
-        guard let http = response as? HTTPURLResponse, http.statusCode == 200 else { throw HGError.message("匿名设备注册暂时不可用") }
-        let object: [String: Any]
-        do { object = try ProtocolJSON.object(data) } catch { throw HGError.message("匿名设备注册响应无效") }
-        guard ProtocolJSON.integer(object["code"] ?? object["Code"]) == 0,
-              let deviceID = ProtocolJSON.identifier(object["device_id_str"] ?? object["device_id"]),
-              let installID = ProtocolJSON.identifier(object["install_id_str"] ?? object["install_id"]) else {
-            throw HGError.message("匿名设备注册未成功，请稍后重试")
-        }
+        guard let http = response as? HTTPURLResponse else { throw HGError.message("匿名设备注册响应无效") }
+        let (deviceID, installID, object) = try registrationResponse(data, http: http)
         var responseHeaders = [String: String]()
         for (key, value) in http.allHeaderFields { responseHeaders[String(describing: key)] = String(describing: value) }
         let allowed = Set(["install_id", "ttreq", "store-region", "store-region-src"])
@@ -79,6 +98,40 @@ enum PlaybackRegistration {
                                           egdi: responseEgdi(object))
         await activate(identity, session: session)
         return identity
+    }
+
+    static func registrationResponse(_ data: Data, http: HTTPURLResponse, now: Date = Date()) throws -> (String, String, [String: Any]) {
+        let status = http.statusCode
+        do {
+            try DramaAPI.checkPlaybackHTTP(http)
+            try DramaAPI.checkPlaybackBusinessRejection(data)
+        } catch let refusal as DramaAPI.PlaybackRefusal {
+            let until = retryDate(http.value(forHTTPHeaderField: "Retry-After"), now: now)
+            throw DramaAPI.PlaybackRefusal(registration: refusal, status: status, retryAt: until)
+        }
+        guard status == 200 else {
+            throw HGError.message("匿名设备注册服务暂时不可用（HTTP \(status)），请稍后重试。")
+        }
+        guard !data.isEmpty else { throw HGError.message("匿名设备注册服务返回空响应，请稍后重试。") }
+        guard let object = try? ProtocolJSON.object(data) else { throw HGError.message("匿名设备注册响应格式无效，请稍后重试。") }
+        if let code = object["code"] ?? object["Code"], Int(ProtocolJSON.text(code)) != 0 {
+            throw HGError.message("匿名设备注册未成功，请稍后重试。")
+        }
+        guard let deviceID = ProtocolJSON.identifier(object["device_id_str"] ?? object["device_id"]),
+              let installID = ProtocolJSON.identifier(object["install_id_str"] ?? object["install_id"]) else {
+            throw HGError.message("匿名设备注册服务未返回有效设备信息，请稍后重试。")
+        }
+        return (deviceID, installID, object)
+    }
+
+    private static func retryDate(_ value: String?, now: Date) -> Date? {
+        guard let value = value?.trimmingCharacters(in: .whitespacesAndNewlines), !value.isEmpty else { return nil }
+        if let seconds = UInt32(value) { return now.addingTimeInterval(TimeInterval(seconds)) }
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.timeZone = TimeZone(secondsFromGMT: 0)
+        formatter.dateFormat = "EEE, dd MMM yyyy HH:mm:ss 'GMT'"
+        return formatter.date(from: value)
     }
 
     /// 注册响应里的 `klink_egdi`：不透明字符串，可能直接给，也可能包在 `data` 里。

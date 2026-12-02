@@ -13,6 +13,19 @@ func playbackRecoveryChecks(resources: URL) async throws {
     let model: [String: Any] = ["fixture":true]
     let track = VideoTrack(url: URL(string: "https://v1.qznovelvod.com/recovery.mp4")!, spadeA: "", encrypted: false, definition: "720p")
     let unexpectedPublicRead: @Sendable () async throws -> VideoTrack = { fatalError("Unexpected public episode lookup") }
+    let tabAPI = DramaAPI(resourceDirectory: resources), tabCalls = Calls()
+    _ = try await tabAPI.playbackTrack(identity: { tabCalls.identity() }, singleTab: { _ in .model(model) },
+        singleV5: { _ in fatalError("Usable video tab must stop lookup") },
+        read: { _,_ in fatalError() }, use: { _ in track })
+    let firstTrace = await tabAPI.lastPlaybackTrace
+    precondition(firstTrace == "A=ok" && tabCalls.registered == 1)
+    do {
+        _ = try await tabAPI.playbackTrack(identity: { fatalError("Reuse the proven session") },
+            singleTab: { _ in throw DramaAPI.PlaybackRefusal(http: 403) },
+            singleV5: { _ in fatalError("Refusal must stop lookup") }, publicEpisode: unexpectedPublicRead,
+            read: { _,_ in fatalError() }, use: { _ in fatalError() })
+        fatalError("Video tab refusal ignored")
+    } catch is DramaAPI.PlaybackRefusal {}
     let singleV5API = DramaAPI(resourceDirectory: resources), v5 = Calls()
     _ = try await singleV5API.playbackTrack(pause: {}, identity: { v5.identity() },
         singleV5: { session in
@@ -104,14 +117,15 @@ func playbackRecoveryChecks(resources: URL) async throws {
 
     let guest = Calls()
     let guestTrack = try await exhausted.playbackTrack(pause: {}, identity: { guest.identity() },
-        singleV5: { _ in .empty }, tabV5: { _ in .empty }, mobile: { _ in .empty }, single: { _ in .empty },
+        singleTab: { _ in .empty }, singleV5: { _ in .empty }, tabV5: { _ in .empty },
+        mobile: { _ in .empty }, legacyMulti: { _ in .empty }, single: { _ in .empty },
         publicEpisode: {
             precondition(guest.legacy == DramaAPI.playbackRoutes.count)
             guest.publicReads += 1
             return track
         }, read: { _,_ in guest.legacy += 1; return .empty }, use: { _ in fatalError("No app model") })
     let guestTrace = await exhausted.lastPlaybackTrace
-    precondition(guestTrace.hasPrefix("V=0B V=0B T=0B M=0B M=0B S=0B G:b="), guestTrace)
+    precondition(guestTrace.hasPrefix("A=0B V=0B M=0B L=0B T=0B S=0B G:b=") && guest.registered == 1, guestTrace)
     precondition(guestTrack.url == track.url && guest.publicReads == 1 && guestTrace.hasSuffix(" W=ok"))
 
     let mixed = try await exhausted.playbackTrack(routes: [], pause: {}, identity: { guest.identity() },
@@ -131,14 +145,10 @@ func playbackRecoveryChecks(resources: URL) async throws {
             read: { _,_ in fatalError() }, use: { _ in fatalError() })
         fatalError("A late transient error masked a hard failure")
     } catch let error as URLError { precondition(error.code == .serverCertificateUntrusted) }
-    let renewed = Calls()
     do {
-        _ = try await exhausted.playbackTrack(routes: DramaAPI.playbackRoutes.filter(\.renewsIdentity),
-            identity: {
-                if renewed.registered > 0 { throw URLError(.cannotConnectToHost) }
-                return renewed.identity()
-            }, tabV5: { _ in .empty }, publicEpisode: unexpectedPublicRead,
-            read: { _,_ in throw URLError(.networkConnectionLost) }, use: { _ in fatalError() })
+        _ = try await exhausted.playbackTrack(identity: { throw URLError(.cannotConnectToHost) },
+            singleTab: { _ in fatalError() }, publicEpisode: unexpectedPublicRead,
+            read: { _,_ in fatalError() }, use: { _ in fatalError() })
         fatalError("Registration errors made guest playback eligible")
     } catch let error as URLError { precondition(error.code == .cannotConnectToHost) }
 
@@ -187,10 +197,16 @@ func playbackRecoveryChecks(resources: URL) async throws {
     } catch { precondition(error.localizedDescription == "服务暂未返回当前分集片源") }
     for refusal in [DramaAPI.PlaybackRefusal(http: 401), .init(code: 1003), .init(retryAfterStatus: 200)] {
         do {
-            _ = try await exhausted.playbackTrack(identity: { guest.identity() }, tabV5: { _ in throw refusal },
+            _ = try await exhausted.playbackTrack(identity: { guest.identity() }, singleTab: { _ in throw refusal },
                 mobile: { _ in fatalError("A refusal must stop app requests") }, publicEpisode: unexpectedPublicRead,
                 read: { _,_ in fatalError() }, use: { _ in fatalError() })
             fatalError("The first app reader's refusal was ignored")
+        } catch let error as DramaAPI.PlaybackRefusal { precondition(error.localizedDescription == refusal.localizedDescription) }
+        do {
+            _ = try await exhausted.playbackTrack(identity: { guest.identity() }, singleTab: { _ in .empty },
+                tabV5: { _ in throw refusal }, single: { _ in fatalError("Refused legacy tab") },
+                publicEpisode: unexpectedPublicRead, read: { _,_ in fatalError() }, use: { _ in fatalError() })
+            fatalError("A refusal after an empty response must stop all readers")
         } catch let error as DramaAPI.PlaybackRefusal { precondition(error.localizedDescription == refusal.localizedDescription) }
     }
     do {

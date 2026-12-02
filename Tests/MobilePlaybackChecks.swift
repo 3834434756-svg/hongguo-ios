@@ -18,6 +18,25 @@ func checkMobilePlayback(context: JSContext, root: URL) async throws {
     let identity = RegisteredIdentity(deviceID: "1234567890123456789", installID: "9876543210987654321", cdid: "synthetic", appDeviceCookie: "never-forward")
     let device = DramaAPI.mobileDevice(identity), body = try DramaAPI.mobileBody(episodeID: "1234")
     precondition(body.starts(with: [31,139]), "Model request must be gzip")
+    let tab = try DramaAPI.videoTabV5Query(identity, episodeID: "1234", single: true)
+    precondition(DramaAPI.singleTabURL.hasSuffix("/video_tab/video_model/v1/"))
+    for pair in [["need_all_video_definition", "true"], ["need_mp4_align", "false"],
+                 ["use_os_player", "false"], ["video_id", "1234"]] {
+        precondition(tab.contains(pair))
+    }
+    for route in [DramaAPI.MultiModelRoute.player, .legacy] {
+        let payload = try DramaAPI.multiModelPayload(episodeID: "1234", route: route)
+        let options = ProtocolJSON.dictionary(payload["biz_param"])
+        precondition(payload["mixed_video_id_map"] as? [String: [String]] == ["1":["1234"]])
+        switch route {
+        case .player:
+            precondition(route.url.hasSuffix("/player/v1/") && payload["dr_scene"] as? String == "player")
+            precondition(options["caller_scene"] as? String == "player" && payload["content_type"] == nil && payload["video_id"] == nil)
+        case .legacy:
+            precondition(route.url.hasSuffix("/multi_video_model/v1/") && payload["dr_scene"] == nil)
+            precondition(options["caller_scene"] == nil && payload["content_type"] as? Int == 1 && payload["video_id"] as? String == "1234")
+        }
+    }
     let signer = ProtocolSigner(resourceDirectory: root.appendingPathComponent("Sources/Networking"))
     let (single, compressed) = try await DramaAPI.singleV5Request(episodeID: "1234", identity: identity,
         signer: signer, now: 1_800_000_000_000)
@@ -32,7 +51,7 @@ func checkMobilePlayback(context: JSContext, root: URL) async throws {
     }
     for list in ["[{}]", #"{"0":{}}"#] {
         let data = Data(#"{"code":0,"data":{"video_id":"clip","video_duration":60,"video_list":\#(list)}}"#.utf8)
-        guard case .model(let model) = try DramaAPI.singlePlaybackRead(data) else { preconditionFailure() }
+        guard case .model(let model) = try DramaAPI.singlePlaybackRead(data, episodeID: "1234") else { preconditionFailure() }
         precondition(model["video_id"] as? String == "clip" && model["video_duration"] as? Int == 60)
     }
     precondition(DramaAPI.singleVideoModel(Data(#"{"code":0,"data":{"video_list":[{}],"video_model":"{"}}"#.utf8)) == nil)
@@ -80,12 +99,46 @@ func checkMobilePlayback(context: JSContext, root: URL) async throws {
     precondition(PlaybackRegistration.responseEgdi(["klink_egdi": "", "data": ["klink_egdi": "later"]]) == "later")
     precondition(PlaybackRegistration.responseEgdi(["device_id": 1]).isEmpty && PlaybackRegistration.responseEgdi(["klink_egdi": 42]).isEmpty)
     let model: [String: Any] = ["video_list":[["main_url":"https://example.test/video", "codec_type":"h264"]]]
-    for entries: [String: Any] in [["1234":["video_model":model]], ["1004":["1234":["video_model":model]]]] {
+    for entries: [String: Any] in [["1234":["video_model":model]], ["1004":["1234":["video_model":model]]],
+                                   ["1":["1234":["video_model":model]]]] {
         let bytes = try ProtocolJSON.data(["code":0,"data":entries])
         let exact = try DramaAPI.mobileVideoModel(bytes, episodeID: "1234")
         let unrelated = try DramaAPI.mobileVideoModel(bytes, episodeID: "5678")
         precondition(exact != nil && unrelated == nil)
     }
+    let modelText = String(decoding: try ProtocolJSON.data(model), as: UTF8.self)
+    for payload: [String: Any] in [
+        ["video_model_data":["1234":["video_model":modelText]], "video_model":["video_id":"5678"]],
+        ["video_id":"1234", "video_model":modelText],
+        ["video_id":"clip", "video_list":["0":["codec_type":"h264"]]]
+    ] {
+        let result = try DramaAPI.singleTabVideoModel(ProtocolJSON.data(["Code":0,"data":payload]), episodeID: "1234")
+        precondition(result?["video_list"] != nil)
+    }
+    for payload: [String: Any] in [
+        ["video_model_data":["5678":["video_model":model]], "video_model":model],
+        ["video_model_data":["1234":["vid":"5678","video_model":model]]],
+        ["video_model":["video_id":5678,"video_list":[[:]]]],
+        ["episode_id":"5678", "video_model":model],
+        ["video_model":"{", "video_list":[[:]]],
+        ["video_list":[]], ["code":123, "video_model":model]
+    ] {
+        let result = try DramaAPI.singleTabVideoModel(ProtocolJSON.data(["code":0,"data":payload]), episodeID: "1234")
+        precondition(result == nil)
+    }
+    for response: [String: Any] in [
+        ["code":101144], ["code":0,"data":["has_permission":false, "video_model":model]],
+        ["code":0,"data":["video_model_data":["1234":["can_play":0,"video_model":model]]]]
+    ] {
+        do {
+            _ = try DramaAPI.singleTabVideoModel(ProtocolJSON.data(response), episodeID: "1234")
+            preconditionFailure("Single-episode refusal accepted")
+        } catch is DramaAPI.PlaybackRefusal { }
+    }
+    let conflicting = try ProtocolJSON.data(["code":0,"data":["1":["1234":["vid":"5678","video_model":model]],
+                                                              "1004":["1234":["video_model":model]]]])
+    let mismatched = try DramaAPI.mobileVideoModel(conflicting, episodeID: "1234")
+    precondition(mismatched == nil)
     do { _ = try DramaAPI.mobileVideoModel(Data(#"{"code":101144}"#.utf8), episodeID: "1234"); preconditionFailure("Business refusal accepted") }
     catch is DramaAPI.PlaybackRefusal { }
     do { _ = try DramaAPI.mobileVideoModel(Data(repeating: 0, count: 2 * 1024 * 1024 + 1), episodeID: "1234"); preconditionFailure("Oversized model accepted") }

@@ -4,7 +4,43 @@ import Foundation
 import JavaScriptCore
 
 @main struct NetworkSelfTest {
+    static func checkPlaybackRegistration() throws {
+        let now = Date(timeIntervalSince1970: 0)
+        func parse(_ status: Int, _ body: String, retry: String? = nil) throws -> (String, String, [String: Any]) {
+            let response = HTTPURLResponse(url: URL(string: "https://example.com")!, statusCode: status,
+                httpVersion: nil, headerFields: retry.map { ["Retry-After": $0] })!
+            return try PlaybackRegistration.registrationResponse(Data(body.utf8), http: response, now: now)
+        }
+        let valid = #"{"device_id_str":"123","install_id":"456"}"#
+        let (device, install, _) = try parse(200, valid)
+        precondition(device == "123" && install == "456")
+        for (status, retry, seconds) in [(401, "", 10), (403, "", 10), (429, "60", 60),
+                                          (503, "Thu, 01 Jan 1970 00:00:30 GMT", 30), (429, "invalid", 10)] {
+            do { _ = try parse(status, valid, retry: retry); fatalError("Registration refusal ignored") }
+            catch let refusal as DramaAPI.PlaybackRefusal {
+                precondition(refusal.isBackoff == (status == 429 || status == 503))
+                precondition(refusal.localizedDescription.contains("HTTP \(status)"))
+                var cooldown = PlaybackRegistration.Cooldown()
+                cooldown.record(refusal, now: now)
+                cooldown.record(URLError(.timedOut), now: now)
+                do { try cooldown.check(now: now.addingTimeInterval(Double(seconds - 1))); fatalError("Early retry") }
+                catch is DramaAPI.PlaybackRefusal {}
+                try cooldown.check(now: now.addingTimeInterval(Double(seconds)))
+            }
+        }
+        do { _ = try parse(200, #"{"code":1003}"#); fatalError("Business refusal ignored") }
+        catch is DramaAPI.PlaybackRefusal {}
+        for (status, body, reason) in [(502, "private", "HTTP 502"), (200, "", "空响应"),
+                                       (200, "private", "格式无效"), (200, #"{"device_id":"0"}"#, "有效设备信息")] {
+            do { _ = try parse(status, body); fatalError("Invalid registration accepted") }
+            catch let error as HGError {
+                precondition(error.localizedDescription.contains(reason) && !error.localizedDescription.contains("private"))
+            }
+        }
+    }
+
     static func main() async throws {
+        try checkPlaybackRegistration()
         let root = URL(fileURLWithPath: CommandLine.arguments[1], isDirectory: true)
         let resources = root.appendingPathComponent("Sources/Networking")
         let fixtures = try JSONSerialization.jsonObject(with: Data(contentsOf: root.appendingPathComponent("Tests/Fixtures/SigningOracle.json"))) as! [[String: Any]]
@@ -499,7 +535,7 @@ import JavaScriptCore
         let postHeaders = DramaAPI.playbackHeaders(identity, post: true), getHeaders = DramaAPI.playbackHeaders(identity, post: false)
         precondition(postHeaders["Cookie"] == "install_id=1; ttreq=2" && getHeaders["Cookie"] == "install_id=1; ttreq=2")
         precondition(postHeaders["Content-Type"] == "application/json; charset=utf-8" && getHeaders["Content-Type"] == nil)
-        precondition(DramaAPI.playbackRoutes.map(\.post) == [false, true, false, true] && DramaAPI.playbackRoutes.map(\.renewsIdentity) == [false, false, true, false])
+        precondition(DramaAPI.playbackRoutes.map(\.post) == [false, true, true])
         precondition(DramaAPI.playbackRoutes.last?.host == DramaAPI.playbackRetryHost)
         let playbackSignature = try await ProtocolSigner(resourceDirectory: resources).signedRequest(baseURL: "https://\(DramaAPI.playbackHost)/reading/bookapi/video_tab/multi_video_model/v1/",
             query: playbackQuery + DramaAPI.tabVideoQuery(episodeID: "7600000000000000001"), body: nil, device: playbackDevice)
@@ -654,7 +690,7 @@ import JavaScriptCore
             precondition(error.localizedDescription == "当前分集的播放地址或解密信息暂时不可用", error.localizedDescription)
             precondition(!(error is URLError))
         }
-        precondition(allCalls.routes == DramaAPI.playbackRoutes && allCalls.identities == 2)
+        precondition(allCalls.routes == DramaAPI.playbackRoutes && allCalls.identities == 1)
         // Single-episode endpoint (2026-11-11): signatures match the GPL reference byte for byte (LiuWQ0809/hongguo-android e73ed41).
         let signQuery = "aid=8662&device_id=123456789", signBody = Data("{\"video_id\":\"123\"}".utf8), signNonce = Data((0...10).map { UInt8($0) })
         precondition(PlayerSign.gorgon(query: signQuery, body: signBody, timestamp: 1700000000) == "8404401c0000f27a76e6957ca1b97022103fad22c9d970977ebb")
