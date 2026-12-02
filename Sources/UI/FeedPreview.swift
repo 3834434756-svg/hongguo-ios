@@ -21,13 +21,16 @@ final class FeedPreview: ObservableObject {
     @Published private(set) var ended = false
     @Published private(set) var failed = false
     @Published private(set) var holding = false
-    private(set) var detail: DramaDetail?
+    @Published private(set) var progress: Double = 0
+    @Published private(set) var detail: DramaDetail?
     private var task: Task<Void, Never>?
     private var ticket = UUID()
     private var stream: ProgressivePlayback?
     private var pinnedURL: URL?
     private var observations: [NSKeyValueObservation] = []
     private var endObserver: NSObjectProtocol?
+    private var timeObserver: Any?
+    private weak var observedPlayer: AVPlayer?
 
     var position: Double { player.map { max(0, $0.currentTime().seconds.isFinite ? $0.currentTime().seconds : 0) } ?? 0 }
 
@@ -81,7 +84,17 @@ final class FeedPreview: ObservableObject {
             Task { @MainActor in guard let self, self.ticket == ticket, item.status == .failed else { return }; self.failed = true }
         })
         endObserver = NotificationCenter.default.addObserver(forName: .AVPlayerItemDidPlayToEndTime, object: item, queue: .main) { [weak self] _ in
-            Task { @MainActor in guard let self, self.ticket == ticket else { return }; self.endHold(); self.ended = true; self.paused = true }
+            Task { @MainActor in guard let self, self.ticket == ticket else { return }; self.endHold(); self.progress = 1; self.ended = true; self.paused = true }
+        }
+        observedPlayer = player
+        timeObserver = player.addPeriodicTimeObserver(forInterval: CMTime(seconds: 0.25, preferredTimescale: 600), queue: .main) { [weak self] time in
+            let current = time.seconds
+            Task { @MainActor in
+                guard let self, self.ticket == ticket, !self.ended,
+                      let duration = self.player?.currentItem?.duration.seconds,
+                      current.isFinite, duration.isFinite, duration > 0 else { return }
+                self.progress = min(max(current / duration, 0), 1)
+            }
         }
         self.player = player
         player.play()
@@ -113,10 +126,11 @@ final class FeedPreview: ObservableObject {
         task?.cancel(); task = nil; ticket = UUID()
         observations.removeAll()
         if let endObserver { NotificationCenter.default.removeObserver(endObserver) }; endObserver = nil
+        if let timeObserver { observedPlayer?.removeTimeObserver(timeObserver) }; timeObserver = nil; observedPlayer = nil
         player?.pause(); player?.replaceCurrentItem(with: nil); player = nil
         stream?.close(); stream = nil
         if let url = pinnedURL { Task { await MediaPreparer.shared.unpin(url) } }; pinnedURL = nil
-        holding = false; dramaID = nil; detail = nil; rendered = false; paused = false; ended = false; failed = false
+        holding = false; dramaID = nil; detail = nil; rendered = false; paused = false; ended = false; failed = false; progress = 0
     }
 }
 
