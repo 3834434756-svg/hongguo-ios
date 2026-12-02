@@ -42,7 +42,14 @@ enum DanmakuEmoji {
         "膜拜": "🙇", "红包": "🧧", "蛋糕": "🎂", "啤酒": "🍺", "咖啡": "☕",
         "牛": "🐮", "猪": "🐷", "猫": "🐱", "摸鱼": "🐟", "干饭": "🍚",
         "委屈": "🥺", "裂开": "💔", "打call": "🙌",
+        // Missing SSEmoji codes from official SSEmojiArray.json.
+        "吐": "🤮", "赶稿中": "✍️", "码住": "📌", "求关注": "🙏",
     ]
+
+    enum Segment: Equatable, Sendable {
+        case text(String)
+        case image(imageName: String, code: String)
+    }
 
     private static let sticker: Character = "\u{FFFC}"
 
@@ -66,6 +73,48 @@ enum DanmakuEmoji {
             index = clean.index(after: close)
         }
         return out
+    }
+
+    /// Splits bullet-comment text into plain text runs (with Unicode emoji fallback) and official CDN icon tokens.
+    static func tokenize(_ text: String, resolveImage: (String) -> String?) -> [Segment] {
+        let hasCode = text.contains("[")
+        let hasSticker = text.contains(sticker)
+        if !hasCode && !hasSticker { return text.isEmpty ? [] : [.text(text)] }
+        var clean = text
+        if hasSticker { clean = clean.replacingOccurrences(of: String(sticker), with: "") }
+        if !hasCode { return clean.isEmpty ? [] : [.text(clean)] }
+
+        var segments: [Segment] = []
+        var buffer = String()
+        buffer.reserveCapacity(clean.count)
+        var index = clean.startIndex
+        while index < clean.endIndex {
+            guard let open = clean[index...].firstIndex(of: "[") else {
+                buffer += clean[index...]
+                break
+            }
+            buffer += clean[index..<open]
+            guard let close = clean[clean.index(after: open)...].firstIndex(of: "]") else {
+                buffer += clean[open...]
+                break
+            }
+            let rawCode = String(clean[clean.index(after: open)..<close])
+            let normalized = rawCode.lowercased()
+            if let imageName = resolveImage(normalized) {
+                if !buffer.isEmpty {
+                    segments.append(.text(buffer))
+                    buffer.removeAll(keepingCapacity: true)
+                }
+                segments.append(.image(imageName: imageName, code: rawCode))
+            } else if let emoji = table[normalized] {
+                buffer += emoji
+            } else {
+                buffer += clean[open...close]
+            }
+            index = clean.index(after: close)
+        }
+        if !buffer.isEmpty { segments.append(.text(buffer)) }
+        return segments
     }
 
     /// Ranges of color-emoji clusters inside text, as String indices [start, end).

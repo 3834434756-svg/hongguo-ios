@@ -9,6 +9,7 @@ xcrun swiftc -swift-version 5 \
   "$project_dir/Tests/NetworkSelfTest.swift" "$project_dir/Tests/PublicEpisodeSourceChecks.swift" "$project_dir/Tests/PlaybackRecoveryChecks.swift" "$project_dir/Tests/MobilePlaybackChecks.swift" "$project_dir/Tests/DanmakuChecks.swift" \
   "$project_dir"/Sources/Danmaku/DanmakuRepository.swift "$project_dir"/Sources/Danmaku/DanmakuLoader.swift \
   "$project_dir"/Sources/Danmaku/DanmakuPrefs.swift "$project_dir"/Sources/Danmaku/DanmakuEmoji.swift \
+  "$project_dir"/Sources/Danmaku/DanmakuEmojiPack.swift \
   -o "$work_dir/network-test" -lz -framework JavaScriptCore
 "$work_dir/network-test" "$project_dir"
 if command -v node >/dev/null 2>&1; then
