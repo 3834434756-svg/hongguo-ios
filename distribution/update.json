@@ -1,19 +1,19 @@
 {
-  "version": "0.1.35",
-  "build": 36,
+  "version": "0.1.36",
+  "build": 37,
   "minimumOSVersion": "17.0",
   "releaseNotes": [
-    "播放时优先获取单集片源，遇到空响应自动重试一次。部分分集仍可能起播失败。",
-    "画中画开启自动连播时，临近片尾提前准备下一集，减少小窗在换集时退出的情况。",
-    "修复开启下一集预加载后，自动换集可能一直显示加载中的问题。",
-    "修复播放服务直接返回清晰度列表时无法识别片源，以及主线路和官网备用线路均不可用时只提示访客限制的问题。"
+    "优化分集播放，优先使用单集接口，并校验返回的片源是否属于所选分集。",
+    "统一播放和推荐请求中的设备信息，减少不同接口之间的参数差异。",
+    "修复部分短剧在首集或切换到后续分集时提示未返回片源、无法播放的问题。",
+    "修复片源为空时重复注册设备、掩盖原始错误的问题。遇到限流时按服务端要求等待。"
   ],
-  "publishedAt": "2026-12-02T06:56:15Z",
-  "downloadURL": "https://github.com/OOIUa/hongguo-ios/releases/download/v0.1.35/Hongguo-iOS-0.1.35-unsigned.ipa",
-  "sha256": "d7b04a4668b1e154bd4e80e0a1692e15aefd0a1ac3a5dd63c12c119b6197fe7a",
-  "size": 2603426,
+  "publishedAt": "2026-12-02T14:58:05Z",
+  "downloadURL": "https://github.com/OOIUa/hongguo-ios/releases/download/v0.1.36/Hongguo-iOS-0.1.36-unsigned.ipa",
+  "sha256": "e281a1616ba5470598acf864e12091cc505da5f99df82bc0dba9bded3d92c1b2",
+  "size": 2604323,
   "mirrors": {
-    "gh-proxy": "https://gh-proxy.com/https://github.com/OOIUa/hongguo-ios/releases/download/v0.1.35/Hongguo-iOS-0.1.35-unsigned.ipa",
-    "ghfast": "https://ghfast.top/https://github.com/OOIUa/hongguo-ios/releases/download/v0.1.35/Hongguo-iOS-0.1.35-unsigned.ipa"
+    "gh-proxy": "https://gh-proxy.com/https://github.com/OOIUa/hongguo-ios/releases/download/v0.1.36/Hongguo-iOS-0.1.36-unsigned.ipa",
+    "ghfast": "https://ghfast.top/https://github.com/OOIUa/hongguo-ios/releases/download/v0.1.36/Hongguo-iOS-0.1.36-unsigned.ipa"
   }
 }
