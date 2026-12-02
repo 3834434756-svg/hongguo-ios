@@ -85,14 +85,21 @@ enum PlayerSign {
         return (Data([0x3c, 0xcc]) + cipher).base64EncodedString()
     }
 
-    private static func argusMessage(query: String, body: Data?, timestamp: Int64, deviceID: String, nonce: [UInt8]) -> [UInt8] {
+    static func argusMessage(query: String, body: Data?, timestamp: Int64, deviceID: String, nonce: [UInt8]) -> [UInt8] {
         let bodyHash = SM3.hash(body.map { [UInt8](HGCrypto.md5($0)) } ?? [UInt8](repeating: 0, count: 16))
         let queryHash = SM3.hash([UInt8](query.utf8))
         let counters = number(1, 1) + number(2, 1) + number(3, 1) + number(7, 3348294860)
-        let environment = text(1, "25053RT47C") + text(2, "16") + text(3, "update_64") + number(4, 2147483648)
+        // Use the exact signed query as the source of device/version claims.
+        let values = URLComponents(string: "https://profile.invalid/?" + query)?.queryItems ?? []
+        func value(_ name: String, fallback: String) -> String {
+            values.first { $0.name == name }?.value.flatMap { $0.isEmpty ? nil : $0 } ?? fallback
+        }
+        let environment = text(1, value("device_type", fallback: "25053RT47C"))
+            + text(2, value("os_version", fallback: "16"))
+            + text(3, value("channel", fallback: "update_64")) + number(4, 2147483648)
         let nonceValue = UInt64(UInt32(nonce[6]) | UInt32(nonce[7]) << 8 | UInt32(nonce[8]) << 16 | UInt32(nonce[9]) << 24) & 0x7fffffff
         var out = number(1, 0x20200929 * 2) + number(2, 2) + number(3, nonceValue)
-        out += text(4, "8662") + text(5, deviceID) + text(6, "1611921764") + text(7, "7.3.5.32") + text(8, "v04.07.01-ml-android")
+        out += text(4, "8662") + text(5, deviceID) + text(6, "1611921764") + text(7, value("version_name", fallback: "7.3.5.32")) + text(8, "v04.07.01-ml-android")
         out += number(9, 135135744) + field(10, [UInt8](repeating: 0, count: 8)) + number(11, 0) + number(12, UInt64(timestamp) * 2)
         out += field(13, Array(bodyHash.prefix(6))) + field(14, Array(queryHash.prefix(6))) + field(15, counters) + field(16, [])
         out += text(20, "none") + number(21, 738) + field(23, environment) + number(25, 2)

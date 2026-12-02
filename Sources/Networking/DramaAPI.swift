@@ -757,7 +757,7 @@ actor DramaAPI {
 
     private func readMobilePlayback(episodeID: String, identity: RegisteredIdentity, route: MultiModelRoute) async throws -> PlaybackRead {
         let body = try Self.mobileBody(episodeID: episodeID, route: route)
-        let device = Self.mobileDevice(identity)
+        let device = Self.deviceQuery(identity)
         let signed = try await signer.signedPlaybackV5(baseURL: route.url,
             query: device.keys.sorted().map { [$0, device[$0]!] }, body: body, device: device,
             now: Int64(Date().timeIntervalSince1970 * 1000))
@@ -774,8 +774,7 @@ actor DramaAPI {
     // Synchronized from LiuWQ0809/hongguo-android commits 675f895, 10bda56 and 1765bfa (2026-11-11, GPL-3.0-only).
 
     static let singleVideoPath = "/novel/player/video_model/v1/"
-    static let singleUserAgent = "com.phoenix.read/73532 (Linux; U; Android 16; zh_CN; 25053RT47C; Build/BP2A.250605.031.A3; "
-        + "Cronet/TTNetVersion:04657795 2026-01-23 QuicVersion:c67e9834 2025-09-08)"
+    static let singleUserAgent = PlaybackRequestProfile.mobileUserAgent
 
     private func readSinglePlayback(episodeID: String, identity: RegisteredIdentity) async throws -> PlaybackRead {
         let body = try Self.singleBody(episodeID: episodeID)
@@ -799,15 +798,10 @@ actor DramaAPI {
         try ProtocolJSON.data(["video_id":episodeID, "content_type":1, "biz_param":["need_all_video_definition":true, "video_platform":3]])
     }
 
-    /// The 7.3.5.32 player profile with keys sorted; the signature covers exactly this query string.
+    /// The shared player profile with keys sorted; the signature covers exactly this query string.
     static func singleQuery(_ identity: RegisteredIdentity, nowMs: Int64) -> String {
-        var q = PlaybackRegistration.deviceProfile
-        for name in ["host_abi", "dragon_device_type", "pv_player", "compliance_status", "need_personal_recommend", "player_so_load", "is_android_pad_screen"] {
-            q.removeValue(forKey: name)
-        }
-        for name in ["version_code", "manifest_version_code", "update_version_code"] { q[name] = "73532" }
-        q["version_name"] = "7.3.5.32"
-        q["device_id"] = identity.deviceID; q["iid"] = identity.installID; q["_rticket"] = String(nowMs)
+        var q = deviceQuery(identity)
+        q["_rticket"] = String(nowMs)
         return q.keys.sorted().map { "\(formEncode($0))=\(formEncode(q[$0]!))" }.joined(separator: "&")
     }
 
@@ -854,13 +848,13 @@ actor DramaAPI {
 
     /// The official player's version, in the query and in the signature alike.
     static func playbackDevice(_ identity: RegisteredIdentity) -> [String: String] {
-        identity.device.merging(["version_code":"73932", "manifest_version_code":"73932", "update_version_code":"73932", "pv_player":"73932", "version_name":"7.3.9.32"]) { $1 }
+        deviceQuery(identity)
     }
 
     static func playbackQuery(_ device: [String: String]) -> [[String]] {
         let order = ["iid", "device_id", "ac", "channel", "aid", "app_name", "version_code", "version_name", "device_platform", "os", "ssmix", "device_type",
                      "device_brand", "language", "os_api", "os_version", "manifest_version_code", "resolution", "dpi", "update_version_code", "host_abi",
-                     "dragon_device_type", "pv_player", "compliance_status", "need_personal_recommend", "player_so_load", "is_android_pad_screen", "cdid"]
+                     "dragon_device_type", "pv_player", "compliance_status", "need_personal_recommend", "player_so_load", "is_android_pad_screen", "cdid", "rom_version", "klink_egdi"]
         return order.compactMap { name in device[name].map { [name, $0] } }
     }
 

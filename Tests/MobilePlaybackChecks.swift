@@ -17,6 +17,37 @@ func checkMobilePlayback(context: JSContext, root: URL) async throws {
     }
     let identity = RegisteredIdentity(deviceID: "1234567890123456789", installID: "9876543210987654321", cdid: "synthetic", appDeviceCookie: "never-forward")
     let device = DramaAPI.mobileDevice(identity), body = try DramaAPI.mobileBody(episodeID: "1234")
+    let profile = PlaybackRequestProfile.parameters
+    let registration = ProtocolJSON.dictionary(PlaybackRegistration.payload(now: 1_800_000_000_000, cdid: identity.cdid)["header"])
+    for (header, query) in [("version_code", "version_code"), ("manifest_version_code", "manifest_version_code"),
+                            ("update_version_code", "update_version_code"), ("app_version", "version_name"),
+                            ("app_version_minor", "version_name"), ("channel", "channel"), ("device_model", "device_type"),
+                            ("device_brand", "device_brand"), ("device_manufacturer", "device_brand"),
+                            ("os_version", "os_version"), ("os_api", "os_api"), ("density_dpi", "dpi"), ("rom_version", "rom_version")] {
+        precondition(ProtocolJSON.text(registration[header]) == profile[query], "Registration/query mismatch: \(header)")
+    }
+    precondition(registration["resolution"] as? String == "1920x1080")
+    let activation = PlaybackRegistration.activationRequest(identity, now: 1_800_000_000_000)
+    let activationValues = Dictionary(uniqueKeysWithValues: URLComponents(url: activation.url!, resolvingAgainstBaseURL: false)!.queryItems!.map { ($0.name, $0.value!) })
+    for (key, value) in profile { precondition(device[key] == value && activationValues[key] == value) }
+    precondition(identity.device == device && DramaAPI.playbackDevice(identity) == device)
+    for ua in [DramaAPI.mobileUserAgent, DramaAPI.videoTabV5UserAgent, DramaAPI.singleUserAgent,
+               PlaybackRegistration.userAgent, activation.value(forHTTPHeaderField: "User-Agent")!] {
+        precondition(ua == "com.phoenix.read/74332 (Linux; U; Android 12; zh_CN_#Hans; PGT-AN10; Build/V417IR;tt-ok/3.12.13.20)")
+    }
+    // Legacy Medusa must consume the supplied profile too, including non-default devices.
+    let protoHex = context.evaluateScript("deviceProto({device_id:'42',device_type:'test-model',device_brand:'test-brand',os_version:'99'}).toString('hex')")!.toString()!
+    let protoBytes = Data(hex: protoHex)!
+    precondition(protoBytes.range(of: Data("test-model".utf8)) != nil && protoBytes.range(of: Data("test-brand".utf8)) != nil)
+    precondition(protoBytes.range(of: Data("25053RT47C".utf8)) == nil)
+    precondition(DramaAPI.playbackHeaders(identity, post: true)["User-Agent"] == DramaAPI.mobileUserAgent)
+    let argusQuery = DramaAPI.singleQuery(identity, nowMs: 1_800_000_000_000)
+    let argusBytes = Data(PlayerSign.argusMessage(query: argusQuery, body: body, timestamp: 1_800_000_000,
+        deviceID: identity.deviceID, nonce: [UInt8](repeating: 0, count: 11)))
+    for text in ["PGT-AN10", "12", "vivo_8662_64", "7.4.3.32"] {
+        precondition(argusBytes.range(of: Data(text.utf8)) != nil, "Argus profile missing \(text)")
+    }
+    for text in ["25053RT47C", "7.3.5.32", "update_64"] { precondition(argusBytes.range(of: Data(text.utf8)) == nil) }
     precondition(body.starts(with: [31,139]), "Model request must be gzip")
     let tab = try DramaAPI.videoTabV5Query(identity, episodeID: "1234", single: true)
     precondition(DramaAPI.singleTabURL.hasSuffix("/video_tab/video_model/v1/"))
@@ -86,6 +117,7 @@ func checkMobilePlayback(context: JSContext, root: URL) async throws {
     precondition(tabValues.first { $0.name == "klink_egdi" } == nil, "No klink_egdi must be written when registration did not send one")
     let activated = RegisteredIdentity(deviceID: identity.deviceID, installID: identity.installID, cdid: identity.cdid,
                                        appDeviceCookie: identity.appDeviceCookie, egdi: "opaque-token")
+    precondition(activated.device == DramaAPI.deviceQuery(activated))
     let activatedQuery = try DramaAPI.videoTabV5Query(activated, episodeID: "1234")
     precondition(activatedQuery.first { $0[0] == "klink_egdi" }?[1] == "opaque-token", "klink_egdi must ride the signed query when present")
     // Compare like with like: tabValues is read back from the signed URL and carries the signer's _rticket.

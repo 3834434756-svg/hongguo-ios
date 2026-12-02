@@ -58,7 +58,7 @@ function medusaV5(url, body, ts, who) {
     const info=proto([[1,1,'sint'],[2,2,'sint'],[3,'8662'],[4,who.device_id],[5,secToken],[6,'!noperm!'],
         [7,-888888,'sint'],[8,-888888,'sint'],[9,3,'sint'],[10,-888888,'sint'],[11,'!notset!'],[12,'Asia/Shanghai,8'],[13,'zh_CN'],[14,4,'sint'],
         [16,0,'float'],[17,0,'float'],[18,0,'float'],[19,0,'float'],[20,0,'float'],[21,0,'float'],
-        [22,who.os_version],[23,41,'sint'],[24,36,'sint'],[25,PROCESS_STARTED,'sint'],[26,PROCESS_STARTED,'sint'],[27,PROCESS_STARTED,'sint'],[28,Date.now(),'sint'],
+        [22,who.os_version],[23,41,'sint'],[24,Number(who.os_api||31),'sint'],[25,PROCESS_STARTED,'sint'],[26,PROCESS_STARTED,'sint'],[27,PROCESS_STARTED,'sint'],[28,Date.now(),'sint'],
         [29,-1,'sint'],[30,devType],[31,brand],[32,devType],[33,devType],[34,brand],[35,brand],[36,brand],[38,31,'sint']]);
     const envLaunch=Math.floor(Math.random()*21)+100, envPid=Math.floor(Math.random()*2000)+10001;
     const env=proto([[1,envLaunch,'sint'],[2,247235599,'sint'],[3,247235596,'sint'],[5,7,'sint'],[6,'v04.10.03.04-bugfix'],[7,envPid,'sint'],[8,who.channel],

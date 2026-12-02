@@ -2,6 +2,24 @@
 // Adapted from N3urda/hongguoTV 6672b55, including the issue 61 capability repair.
 import Foundation
 
+/// Shared registration/query/UA profile, aligned with lvguo-core 1.1.9 (98e13a6).
+enum PlaybackRequestProfile {
+    static let parameters: [String: String] = [
+        "device_platform":"android", "os":"android", "ssmix":"a",
+        "channel":"vivo_8662_64", "aid":"8662", "app_name":"novelread",
+        "version_code":"74332", "version_name":"7.4.3.32",
+        "manifest_version_code":"74332", "update_version_code":"74332",
+        "resolution":"1920*1080", "dpi":"280", "device_type":"PGT-AN10",
+        "device_brand":"HONOR", "language":"zh", "os_api":"31", "os_version":"12",
+        "ac":"wifi", "host_abi":"arm64-v8a", "dragon_device_type":"phone",
+        "pv_player":"74332", "compliance_status":"0", "need_personal_recommend":"1",
+        "player_so_load":"1", "is_android_pad_screen":"0", "rom_version":"V417IR+release-keys"
+    ]
+    static let build = "V417IR"
+    static let mobileUserAgent = "com.phoenix.read/\(parameters["version_code"]!) (Linux; U; Android \(parameters["os_version"]!); zh_CN_#Hans; \(parameters["device_type"]!); Build/\(build);tt-ok/3.12.13.20)"
+    static let tabUserAgent = mobileUserAgent
+}
+
 extension DramaAPI {
     enum MultiModelRoute {
         case player, legacy
@@ -12,13 +30,12 @@ extension DramaAPI {
     }
 
     static let singleV5URL = "https://api5-normal-sinfonlinea.fqnovel.com/novel/player/video_model/v1/"
-    static let mobileUserAgent = "com.phoenix.read/73932 (Linux; U; Android 12; zh_CN_#Hans; PGT-AN10; Build/V417IR;tt-ok/3.12.13.20)"
+    static let mobileUserAgent = PlaybackRequestProfile.mobileUserAgent
 
     static let singleTabURL = "https://api5-normal-sinfonlinea.fqnovel.com/reading/bookapi/video_tab/video_model/v1/"
     static let videoTabV5URL = "https://api5-normal-sinfonlineb.fqnovel.com/reading/bookapi/video_tab/multi_video_model/v1/"
 
-    static let videoTabV5UserAgent = "com.phoenix.read/73932 (Linux; U; Android 16; zh_CN; 25053RT47C; Build/BP2A.250605.031.A3; "
-        + "Cronet/TTNetVersion:04657795 2026-01-23 QuicVersion:c67e9834 2025-09-08)"
+    static let videoTabV5UserAgent = PlaybackRequestProfile.tabUserAgent
 
     /// 官方播放 query 的完整设备上下文（2026-11-24 对齐 hongguo-android c0821c6 / lvguo-tv 的可用形态）。
     ///
@@ -27,22 +44,10 @@ extension DramaAPI {
     /// 但上游把这些当作「设备画像不完整」，同样回 200 + 0 字节。注册下发 klink_egdi 时附带
     /// （空值不写，避免污染签名串）。
     static func deviceQuery(_ identity: RegisteredIdentity) -> [String: String] {
-        var values: [String: String] = [
-            "device_platform":"android", "os":"android", "ssmix":"a",
-            "cdid":identity.cdid, "channel":"vivo_8662_64",
-            "aid":"8662", "app_name":"novelread",
-            "version_code":"74332", "version_name":"7.4.3.32",
-            "manifest_version_code":"74332", "update_version_code":"74332",
-            "resolution":"1920*1080", "dpi":"280",
-            "device_type":"PGT-AN10", "device_brand":"HONOR",
-            "language":"zh", "os_api":"31", "os_version":"12",
-            "ac":"wifi", "host_abi":"arm64-v8a",
-            "dragon_device_type":"phone", "pv_player":"74332",
-            "compliance_status":"0", "need_personal_recommend":"1",
-            "player_so_load":"1", "is_android_pad_screen":"0",
-            "rom_version":"V417IR+release-keys",
-            "iid":identity.installID, "device_id":identity.deviceID,
-        ]
+        var values = PlaybackRequestProfile.parameters
+        values["cdid"] = identity.cdid
+        values["iid"] = identity.installID
+        values["device_id"] = identity.deviceID
         if !identity.egdi.isEmpty { values["klink_egdi"] = identity.egdi }
         return values
     }
@@ -61,8 +66,7 @@ extension DramaAPI {
     /// medusa 信封的 `who`（设备画像）。签名器从中取 device_id / device_type / device_brand / os_version /
     /// version_name / channel；键按字母排序，保证同一台设备每次生成相同顺序。
     static func mobileDevice(_ identity: RegisteredIdentity) -> [String: String] {
-        deviceQuery(identity).filter { ["aid","app_name","version_code","version_name","channel","device_platform","device_type",
-                                         "device_brand","os_version","update_version_code","iid","cdid","device_id"].contains($0.key) }
+        deviceQuery(identity)
     }
 
     static func multiModelPayload(episodeID: String, route: MultiModelRoute) throws -> [String: Any] {

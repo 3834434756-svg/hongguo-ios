@@ -351,7 +351,10 @@ import JavaScriptCore
         precondition(value(signedQuery0, "device_id") == registered.deviceID && value(signedQuery0, "iid") == registered.installID)
         precondition(value(signedQuery0, "version_code") == "74332" && value(signedQuery0, "version_name") == "7.4.3.32" && value(signedQuery0, "pv_player") == "74332")
         precondition(signedQuery0.filter { $0.name == "_rticket" }.count == 1 && signs.values[0].2["version_name"] == "7.4.3.32")
-        precondition(signedRequests[0].value(forHTTPHeaderField: "User-Agent")!.hasPrefix("com.phoenix.read/74332"))
+        precondition(signedRequests[0].value(forHTTPHeaderField: "User-Agent") == PlaybackRequestProfile.mobileUserAgent)
+        for (key, expected) in PlaybackRequestProfile.parameters {
+            precondition(value(signedQuery0, key) == expected && signs.values[0].2[key] == expected, "Feed/signature profile mismatch: \(key)")
+        }
         precondition(signedRequests[0].value(forHTTPHeaderField: "Cookie") == registered.appDeviceCookie)
         // The cell continuation uses the server cursor and filter_ids.
         var continued = entry.cursor; continued.filterIDs = ["7600000000000000101"]
@@ -526,7 +529,7 @@ import JavaScriptCore
         let playbackQuery = DramaAPI.playbackQuery(playbackDevice)
         precondition(Dictionary(uniqueKeysWithValues: playbackQuery.map { ($0[0], $0[1]) }) == playbackDevice, "playback query carries every device field")
         precondition(playbackQuery.first == ["iid","9999999999999999998"] && playbackQuery[1] == ["device_id","9999999999999999999"])
-        precondition(playbackDevice["version_name"] == "7.3.9.32" && playbackDevice["version_code"] == "73932" && playbackDevice["pv_player"] == "73932")
+        precondition(playbackDevice["version_name"] == "7.4.3.32" && playbackDevice["version_code"] == "74332" && playbackDevice["pv_player"] == "74332")
         let tabQuery = DramaAPI.tabVideoQuery(episodeID: "7600000000000000001").map { URLQueryItem(name: $0[0], value: $0[1]) }
         for (name, expected) in [("video_id","7600000000000000001"),("video_id_type","0"),("device_level","1"),("need_all_video_definition","1"),
                                  ("need_mp4_align","0"),("use_os_player","0"),("video_platform","1024"),("source","0"),("from_video_id","")] {
@@ -704,8 +707,8 @@ import JavaScriptCore
         let singleQuery = DramaAPI.singleQuery(routeIdentity, nowMs: 1700000000123)
         precondition(singleQuery.hasPrefix("_rticket=1700000000123&ac=wifi&aid=8662&"), singleQuery)
         precondition(singleQuery.contains("&device_id=7777777777777777&") && singleQuery.contains("&iid=8888888888888888&")
-            && singleQuery.contains("&resolution=1280*2772&") && singleQuery.hasSuffix("&version_code=73532&version_name=7.3.5.32"))
-        precondition(!singleQuery.contains("pv_player") && !singleQuery.contains("cdid") && !singleQuery.contains("host_abi"))
+            && singleQuery.contains("&resolution=1920*1080&") && singleQuery.hasSuffix("&version_code=74332&version_name=7.4.3.32"))
+        precondition(singleQuery.contains("pv_player=74332") && singleQuery.contains("cdid=") && singleQuery.contains("host_abi="))
         let singleModelJSON = "{\"video_id\":\"v1\",\"video_list\":[]}"
         for value in [try ProtocolJSON.object(Data(singleModelJSON.utf8)), singleModelJSON, Data(singleModelJSON.utf8).base64EncodedString()] as [Any] {
             let reply = try ProtocolJSON.data(["code":0, "data":["video_model":value]])

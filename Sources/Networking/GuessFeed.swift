@@ -93,7 +93,7 @@ enum GuessFeed {
     static let maxOffset = 600
     static let entryPath = "/reading/bookapi/bookmall/tab/v1/", cellPath = "/reading/bookapi/bookmall/cell/change/v1/"
     static let signedVersionCode = "74332", signedVersionName = "7.4.3.32"
-    static let signedUserAgent = "com.phoenix.read/74332 (Linux; U; Android 16; zh_CN; 25053RT47C; Build/BP2A.250605.031.A3)"
+    static let signedUserAgent = PlaybackRequestProfile.mobileUserAgent
     /// filter_ids stays well inside common URL limits; older ids are still filtered locally.
     static let filterLimit = 120
     private static let deviceKeys: Set<String> = ["channel", "device_platform", "os", "ssmix", "device_type", "device_brand",
@@ -209,13 +209,13 @@ enum GuessFeed {
         return request
     }
 
-    /// The registered identity and device fields go first in the official order, the feed's parameters override them,
-    /// and pv_player follows the feed version. The signer appends the jittered `_rticket` it signs.
+    /// The registered profile goes first in the official order; feed pagination adds only non-device fields.
+    /// The signer appends the jittered `_rticket` it signs.
     static func signedRequest(account: GuessAccount?, cursor: GuessCursor, identity: RegisteredIdentity, host: String, sign: Sign) async throws -> URLRequest {
-        let device = identity.device.merging(["version_code":signedVersionCode, "manifest_version_code":signedVersionCode,
-            "update_version_code":signedVersionCode, "pv_player":signedVersionCode, "version_name":signedVersionName]) { $1 }
+        let device = DramaAPI.deviceQuery(identity)
         var pairs = DramaAPI.playbackQuery(device)
-        for (key, value) in query(account: account, cursor: cursor, signed: true, rticket: nil) {
+        // The anonymous registered device owns all device claims; account contributes only its cookie.
+        for (key, value) in query(account: account, cursor: cursor, signed: true, rticket: nil) where device[key] == nil {
             if let index = pairs.firstIndex(where: { $0[0] == key }) { pairs[index][1] = value } else { pairs.append([key, value]) }
         }
         let signed = try await sign("https://\(host)\(cursor.flow == nil ? entryPath : cellPath)", pairs, device)
