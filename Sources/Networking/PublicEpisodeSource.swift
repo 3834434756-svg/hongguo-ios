@@ -8,7 +8,7 @@ enum PublicEpisodeSource {
 
         var errorDescription: String? {
             switch self {
-            case .unavailable: return "官网暂未向访客提供本集完整片源"
+            case .unavailable: return "播放服务暂未返回本集片源，官网备用线路也无法提供完整视频。请稍后重试。"
             case .rateLimited: return "官网请求过于频繁，请稍后再试"
             case .invalidResponse: return "官网未返回有效的分集播放信息"
             case .http(let status): return "官网片源请求失败（HTTP \(status)）"

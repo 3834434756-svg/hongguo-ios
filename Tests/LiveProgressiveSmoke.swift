@@ -21,8 +21,14 @@ import CoreVideo
             guard let episode = detail.episodes.first else { throw MediaError.unavailable }
             let requested = CommandLine.arguments.first(where: { $0.hasPrefix("--episode=") })?.dropFirst("--episode=".count).description ?? episode.id
             let seriesID = detail.episodes.contains(where: { $0.id == requested }) ? detail.drama.id : nil
-            let track = try await api.track(episodeID: requested, seriesID: seriesID)
-            print("playback_trace=\(await api.lastPlaybackTrace)")
+            let track: VideoTrack
+            do {
+                track = try await api.track(episodeID: requested, seriesID: seriesID)
+            } catch {
+                print("playback_trace=\(await api.lastPlaybackTrace)")
+                throw error
+            }
+            print("playback_trace=\(await api.lastPlaybackTrace) quality=\(track.definition)")
             stage = "range-index"
             let source = try await ProgressiveSource.open(track: track, episodeID: requested, cache: ProgressiveCache(root: cacheRoot))
             playback = await ProgressivePlayback.make(source: source)

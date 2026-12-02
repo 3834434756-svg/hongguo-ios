@@ -13,6 +13,42 @@ func playbackRecoveryChecks(resources: URL) async throws {
     let model: [String: Any] = ["fixture":true]
     let track = VideoTrack(url: URL(string: "https://v1.qznovelvod.com/recovery.mp4")!, spadeA: "", encrypted: false, definition: "720p")
     let unexpectedPublicRead: @Sendable () async throws -> VideoTrack = { fatalError("Unexpected public episode lookup") }
+    let singleV5API = DramaAPI(resourceDirectory: resources), v5 = Calls()
+    _ = try await singleV5API.playbackTrack(pause: {}, identity: { v5.identity() },
+        singleV5: { session in
+            v5.identities.append(session)
+            return v5.identities.count == 1 ? .empty : .model(model)
+        }, tabV5: { _ in fatalError("Retry the single-episode reader first") },
+        publicEpisode: unexpectedPublicRead, read: { _,_ in fatalError() }, use: { _ in track })
+    let v5Trace = await singleV5API.lastPlaybackTrace
+    precondition(v5Trace == "V=0B V=ok" && v5.registered == 1 && v5.identities.count == 2)
+    precondition(v5.identities[0] == v5.identities[1])
+
+    do {
+        _ = try await singleV5API.playbackTrack(identity: { fatalError("Reuse the proven session") },
+            singleV5: { _ in throw DramaAPI.PlaybackRefusal(http: 429) },
+            tabV5: { _ in fatalError("Backoff must stop all readers") },
+            publicEpisode: unexpectedPublicRead, read: { _,_ in fatalError() }, use: { _ in fatalError() })
+        fatalError("Ignored backoff")
+    } catch let error as DramaAPI.PlaybackRefusal { precondition(error.isBackoff) }
+    let backoffTrace = await singleV5API.lastPlaybackTrace
+    precondition(backoffTrace == "V=backoff")
+    do {
+        _ = try await singleV5API.playbackTrack(identity: { fatalError("Backoff must preserve the session") },
+            singleV5: { _ in throw URLError(.cancelled) }, tabV5: { _ in fatalError("Cancellation must stop all readers") },
+            read: { _,_ in fatalError() }, use: { _ in fatalError() })
+        fatalError("Ignored cancellation")
+    } catch is CancellationError { }
+
+    // The first empty reply can leave only the website's reserved share of the budget.
+    _ = try await singleV5API.playbackTrack(budget: 3, now: { v5.time },
+        pause: { fatalError("No time to retry") }, identity: { fatalError("Reuse the proven session") },
+        singleV5: { _ in v5.time = 2.1; return .empty },
+        tabV5: { _ in fatalError("Tab reader consumed the website budget") },
+        publicEpisode: { track }, read: { _,_ in fatalError() }, use: { _ in fatalError() })
+    let cutoffTrace = await singleV5API.lastPlaybackTrace
+    precondition(cutoffTrace.hasPrefix("V=0B V=budget") && cutoffTrace.hasSuffix("W=ok"))
+
     let mobileAPI = DramaAPI(resourceDirectory: resources), mobileCalls = Calls()
     _ = try await mobileAPI.playbackTrack(pause: {}, identity: { mobileCalls.identity() },
         mobile: { _ in mobileCalls.singles += 1; return .model(model) },
@@ -68,13 +104,14 @@ func playbackRecoveryChecks(resources: URL) async throws {
 
     let guest = Calls()
     let guestTrack = try await exhausted.playbackTrack(pause: {}, identity: { guest.identity() },
-        tabV5: { _ in .empty }, mobile: { _ in .empty }, single: { _ in .empty },
+        singleV5: { _ in .empty }, tabV5: { _ in .empty }, mobile: { _ in .empty }, single: { _ in .empty },
         publicEpisode: {
             precondition(guest.legacy == DramaAPI.playbackRoutes.count)
             guest.publicReads += 1
             return track
         }, read: { _,_ in guest.legacy += 1; return .empty }, use: { _ in fatalError("No app model") })
     let guestTrace = await exhausted.lastPlaybackTrace
+    precondition(guestTrace.hasPrefix("V=0B V=0B T=0B M=0B M=0B S=0B G:b="), guestTrace)
     precondition(guestTrack.url == track.url && guest.publicReads == 1 && guestTrace.hasSuffix(" W=ok"))
 
     let mixed = try await exhausted.playbackTrack(routes: [], pause: {}, identity: { guest.identity() },

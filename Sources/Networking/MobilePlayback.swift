@@ -5,7 +5,10 @@ import Foundation
 extension DramaAPI {
     static let mobileVideoURL = "https://api5-normal-sinfonlinea.fqnovel.com/novel/player/multi_video_model/player/v1"
 
-    /// video_tab 属于 player 签名族，走 v5 无正文 GET（2026-11-20 起唯一可用的取源路径）。
+    static let singleV5URL = "https://api5-normal-sinfonlinea.fqnovel.com/novel/player/video_model/v1/"
+    static let mobileUserAgent = "com.phoenix.read/73932 (Linux; U; Android 12; zh_CN_#Hans; PGT-AN10; Build/V417IR;tt-ok/3.12.13.20)"
+
+    /// video_tab 备用线路使用无正文 GET。
     static let videoTabV5URL = "https://api5-normal-sinfonlineb.fqnovel.com/reading/bookapi/video_tab/multi_video_model/v1/"
 
     static let videoTabV5UserAgent = "com.phoenix.read/73932 (Linux; U; Android 16; zh_CN; 25053RT47C; Build/BP2A.250605.031.A3; "
@@ -64,6 +67,29 @@ extension DramaAPI {
                          "use_os_player":false, "use_server_dns":false, "video_platform":1024],
             "mixed_video_id_map":["1004":[episodeID]], "dr_scene":"player"
         ]))
+    }
+
+    /// 与 Android v0.8.5 共用单集请求格式。复用本地组件，不附带账号 Cookie。
+    static func singleV5Request(episodeID: String, identity: RegisteredIdentity, signer: ProtocolSigner,
+                                now: Int64) async throws -> (request: SignedProtocolRequest, body: Data) {
+        guard ProtocolJSON.identifier(episodeID) != nil else { throw HGError.message("分集编号无效") }
+        let options: [String: Any] = ["detail_page_version":0, "device_level":1, "need_all_video_definition":true,
+            "need_mp4_align":false, "use_os_player":false, "use_server_dns":false, "video_platform":3]
+        let body = try HGCrypto.gzip(ProtocolJSON.data(["biz_param":options, "video_id":episodeID]))
+        let values = deviceQuery(identity)
+        let signed = try await signer.signedPlaybackV5(baseURL: singleV5URL,
+            query: values.keys.sorted().map { [$0, values[$0]!] }, body: body, device: mobileDevice(identity), now: now)
+        guard let url = URLComponents(url: signed.url, resolvingAgainstBaseURL: false),
+              let query = url.percentEncodedQuery, let ticket = url.queryItems?.first(where: { $0.name == "_rticket" })?.value
+        else { throw HGError.message("单集播放请求无效") }
+        var headers = try PlayerSign.headers(query: query, body: body, nowMs: now, deviceID: identity.deviceID)
+        headers.merge(signed.headers) { $1 }
+        headers["x-ss-req-ticket"] = ticket
+        headers["User-Agent"] = mobileUserAgent
+        headers["Accept"] = "application/json"
+        headers["Content-Type"] = "application/json; charset=utf-8"
+        headers["Content-Encoding"] = "gzip"
+        return (SignedProtocolRequest(url: signed.url, headers: headers), body)
     }
 
     static func mobileVideoModel(_ data: Data, episodeID: String) throws -> [String: Any]? {

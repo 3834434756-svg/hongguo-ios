@@ -19,6 +19,26 @@ func checkMobilePlayback(context: JSContext, root: URL) async throws {
     let device = DramaAPI.mobileDevice(identity), body = try DramaAPI.mobileBody(episodeID: "1234")
     precondition(body.starts(with: [31,139]), "Model request must be gzip")
     let signer = ProtocolSigner(resourceDirectory: root.appendingPathComponent("Sources/Networking"))
+    let (single, compressed) = try await DramaAPI.singleV5Request(episodeID: "1234", identity: identity,
+        signer: signer, now: 1_800_000_000_000)
+    precondition(single.url.absoluteString.hasPrefix(DramaAPI.singleV5URL + "?"))
+    precondition(compressed.starts(with: [31, 139]) && single.headers["Content-Encoding"] == "gzip")
+    precondition(single.headers["x-ss-stub"] == HGCrypto.md5(compressed).hexString.uppercased())
+    let requestItems = URLComponents(url: single.url, resolvingAgainstBaseURL: false)!.queryItems!
+    precondition(requestItems.first { $0.name == "_rticket" }?.value == single.headers["x-ss-req-ticket"])
+    precondition(single.headers.keys.allSatisfy { $0.lowercased() != "cookie" })
+    for name in ["x-argus", "x-ladon", "x-gorgon", "x-helios", "x-medusa"] {
+        precondition(single.headers[name]?.isEmpty == false)
+    }
+    for list in ["[{}]", #"{"0":{}}"#] {
+        let data = Data(#"{"code":0,"data":{"video_id":"clip","video_duration":60,"video_list":\#(list)}}"#.utf8)
+        guard case .model(let model) = try DramaAPI.singlePlaybackRead(data) else { preconditionFailure() }
+        precondition(model["video_id"] as? String == "clip" && model["video_duration"] as? Int == 60)
+    }
+    precondition(DramaAPI.singleVideoModel(Data(#"{"code":0,"data":{"video_list":[{}],"video_model":"{"}}"#.utf8)) == nil)
+    precondition(DramaAPI.singleVideoModel(Data(#"{"code":0,"data":{"video_list":"[]","video_model":null}}"#.utf8)) == nil)
+    let nestedSingle = Data(#"{"code":0,"data":{"video_list":[{}],"video_model":{"video_id":"nested"}}}"#.utf8)
+    precondition(DramaAPI.singleVideoModel(nestedSingle)?["video_id"] as? String == "nested")
     let signed = try await signer.signedPlaybackV5(baseURL: "https://example.test/model", query: device.keys.sorted().map { [$0, device[$0]!] }, body: body, device: device, now: 1_800_000_000_000)
     let values = URLComponents(url: signed.url, resolvingAgainstBaseURL: false)!.queryItems!
     precondition(values.first { $0.name == "device_id" }?.value == identity.deviceID)

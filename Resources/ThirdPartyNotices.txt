@@ -110,3 +110,9 @@ Playback comments and public catalog (2026-11-27)
   https://github.com/jycao2/hongguoTV/tree/09019a35691fcbf054217eb7fcf039c7a8dc25e7
 - Actor rankings and read-only series reviews follow the response formats used by hongguo-android v0.8.2 (GPL-3.0-only).
   https://github.com/OOIUa/hongguo-android/tree/v0.8.2/app/src/main/java/com/hongguo/android
+
+## iOS 单集播放
+
+单集请求与片源解析参考 OOIUa/hongguo-android v0.8.5（GPL-3.0-only）和 Amor5207/lvguo-core 1.1.7（GPL-3.0）。本应用沿用已有的本机播放组件。
+https://github.com/OOIUa/hongguo-android/commit/316e5f2
+https://github.com/Amor5207/lvguo-core/commit/59c02cc19c07a6aa740c02cd7a64e213ef75e6c8

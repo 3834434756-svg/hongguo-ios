@@ -3,7 +3,7 @@ import Combine
 import SwiftUI
 import UIKit
 
-/// One picture layer for the whole player screen. Episodes swap the layer's player instead of replacing the layer,
+/// One picture layer for the whole player screen. Episodes share the queue player and its layer,
 /// so 小窗播放 (picture in picture) keeps running when autoplay moves to the next episode.
 @MainActor
 final class PlayerSurface: NSObject, ObservableObject, AVPictureInPictureControllerDelegate {
@@ -66,7 +66,10 @@ final class PlayerSurface: NSObject, ObservableObject, AVPictureInPictureControl
         Task { @MainActor in self.pipStarting = true }
     }
     nonisolated func pictureInPictureControllerDidStartPictureInPicture(_ controller: AVPictureInPictureController) {
-        Task { @MainActor in self.pipStarting = false; self.pipActive = true }
+        Task { @MainActor in
+            self.pipStarting = false; self.pipActive = true
+            self.session?.setPictureInPicture(true)
+        }
     }
     nonisolated func pictureInPictureController(_ controller: AVPictureInPictureController, failedToStartPictureInPictureWithError error: Error) {
         Task { @MainActor in self.pipStarting = false; self.pipActive = false }
@@ -74,6 +77,7 @@ final class PlayerSurface: NSObject, ObservableObject, AVPictureInPictureControl
     nonisolated func pictureInPictureControllerDidStopPictureInPicture(_ controller: AVPictureInPictureController) {
         Task { @MainActor in
             self.pipStarting = false; self.pipActive = false
+            self.session?.setPictureInPicture(false)
             if UIApplication.shared.applicationState == .background { self.closedInBackground?() }
         }
     }

@@ -1,0 +1,213 @@
+import AVFoundation
+import Foundation
+
+// Host-only doubles for the iOS shell and transport. PlayerSession and AVQueuePlayer
+// are the production ones, playing a locally generated, nine-second H.264 movie.
+struct PlaybackRequest {
+    let detail: DramaDetail
+    var index = 0
+    var position = 0.0
+    var recordsLocalHistory = true
+}
+@MainActor final class AppModel {
+    var preloadNext = true, autoNext = true
+    var speed: Float = 1.5
+    var playbackQuality = "auto"
+    let library: LibraryStore
+    init(root: URL) { library = LibraryStore(directory: root) }
+    func play(_ drama: Drama) {}
+}
+struct AVAudioSession {
+    enum Category { case playback }
+    enum Mode { case moviePlayback }
+    enum Options { case notifyOthersOnDeactivation }
+    static let interruptionNotification = Notification.Name("test-interruption")
+    static func sharedInstance() -> Self { Self() }
+    func setCategory(_ category: Category, mode: Mode) {}
+    func setActive(_ active: Bool, options: Options? = nil) {}
+}
+@MainActor final class AccountService {
+    static let shared = AccountService()
+    let playbackToken = UUID()
+    var historyOwner: String? { nil }
+    func observePlayback(drama: Drama, episode: Episode, position: Double, duration: Double, token: UUID, force: Bool) {}
+}
+enum Haptics { static func holdSpeedBegan() {} }
+func friendlyError(_ error: Error) -> String { error.localizedDescription }
+struct RelatedWork { let id: String, drama: Drama, season: String, upcoming: Bool }
+enum RelatedWorks { static func nextSeason(_ works: [RelatedWork]) -> RelatedWork? { nil } }
+@MainActor final class DramaAPI {
+    static let shared = DramaAPI()
+    var movie: URL!
+    var requests = [String]()
+    var cancelledID: String?
+    func track(episodeID: String, seriesID: String, quality: String) async throws -> VideoTrack {
+        requests.append(episodeID)
+        if episodeID == cancelledID { throw CancellationError() }
+        return VideoTrack(url: movie, spadeA: "", encrypted: false, definition: quality)
+    }
+    func related(id: String) -> [RelatedWork] { [] }
+    func upcomingRelease(id: String, title: String) -> String { "" }
+}
+@MainActor final class MediaPreparer {
+    static let shared = MediaPreparer()
+    var pins = 0
+    var downloads = 0
+    func cachedPlayback(track: VideoTrack, episodeID: String) -> URL? { nil }
+    func pin(_ url: URL) { pins += 1 }
+    func unpin(_ url: URL) { pins -= 1; precondition(pins >= 0) }
+    func prepare(track: VideoTrack, episodeID: String, progress: (String, Double) -> Void) -> URL {
+        downloads += 1
+        return track.url
+    }
+}
+@MainActor final class ProgressivePlayback {
+    let asset: AVURLAsset
+    static var openStreams = 0
+    private init(url: URL) { asset = AVURLAsset(url: url); Self.openStreams += 1 }
+    static func open(track: VideoTrack, episodeID: String, progress: (String, Double) -> Void = { _, _ in }) -> ProgressivePlayback {
+        progress("", 1)
+        return ProgressivePlayback(url: track.url)
+    }
+    func resume() {}
+    func pause() {}
+    func close() { Self.openStreams -= 1; precondition(Self.openStreams >= 0) }
+}
+
+@main @MainActor enum PlayerSessionSelfTest {
+    static func until(_ reason: String, check: () -> Bool) async throws {
+        let deadline = Date().addingTimeInterval(9)
+        while !check() {
+            guard Date() < deadline else { throw HGError.message("Timeout: " + reason) }
+            try await Task.sleep(for: .milliseconds(25))
+        }
+    }
+
+    static func main() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let movie = root.appendingPathComponent("local.mp4")
+        try await ProgressiveFixture.make().plain.write(to: movie)
+        DramaAPI.shared.movie = movie
+        let detail = DramaDetail(
+            drama: Drama(id: "demo", title: "test", coverURL: "", summary: "", episodeCount: 3),
+            episodes: (1...3).map { Episode(id: String($0), index: $0, title: "") })
+        let app = AppModel(root: root)
+        let session = PlayerSession(request: PlaybackRequest(detail: detail), app: app)
+        session.start()
+        try await until("initial item") { session.player?.currentItem != nil }
+        let player = session.player as! AVQueuePlayer
+        session.surfaceDisplayChanged(true)
+        try await until("second item queued") { player.items().count == 2 }
+        let first = player.currentItem!
+        let second = player.items()[1]
+
+        // AVFoundation can deliver the end notification before it updates currentItem.
+        // Keep the queued item intact until that update and ignore a duplicate late notification.
+        NotificationCenter.default.post(name: .AVPlayerItemDidPlayToEndTime, object: first)
+        try await Task.sleep(for: .milliseconds(80))
+        precondition(player.items().contains(second), "end notification discarded a ready item")
+        if player.currentItem === first { player.advanceToNextItem() }
+        try await until("second episode playing") {
+            session.index == 1 && session.rendered && !session.buffering && player.currentTime().seconds > 0.1
+        }
+        NotificationCenter.default.post(name: .AVPlayerItemDidPlayToEndTime, object: first)
+        precondition(player.currentItem === second && player.rate == app.speed)
+        try await until("third item queued") { player.items().count == 2 }
+        await player.seek(to: CMTime(seconds: 8.5, preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero)
+        try await until("natural queue advancement") {
+            session.index == 2 && session.rendered && !session.buffering && player.currentTime().seconds > 0.1
+        }
+        precondition(DramaAPI.shared.requests == ["1", "2", "3"])
+        precondition(app.library.progress(for: detail.drama.id)?.episodeID == "3")
+        session.stop()
+        try await until("cache releases") { MediaPreparer.shared.pins == 0 && ProgressivePlayback.openStreams == 0 }
+        print("PASS queued autoplay, early/late end notifications, speed, history and cache ownership")
+
+        app.preloadNext = false
+        let downloads = MediaPreparer.shared.downloads
+        let pip = PlayerSession(request: PlaybackRequest(detail: detail), app: app)
+        pip.start()
+        try await until("inline player") { pip.player?.currentItem != nil }
+        let inline = pip.player as! AVQueuePlayer
+        pip.surfaceDisplayChanged(true)
+        try await until("initial playback") { pip.rendered && pip.isPlaying }
+        precondition(inline.items().count == 1)
+        pip.setPictureInPicture(true)
+        pip.surfaceDisplayChanged(false)
+        try await until("PiP next stream") { inline.items().count == 2 }
+        await inline.seek(to: CMTime(seconds: 8.5, preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero)
+        try await until("PiP continued without inline surface") {
+            pip.index == 1 && pip.isPlaying && pip.rendered && inline.items().count == 2
+        }
+        precondition(inline === pip.player && MediaPreparer.shared.downloads == downloads)
+        app.autoNext = false
+        pip.preferencesChanged()
+        precondition(inline.items().count == 1 && inline.actionAtItemEnd == .pause)
+        pip.setPictureInPicture(false)
+        pip.stop()
+        try await until("stream releases") { ProgressivePlayback.openStreams == 0 }
+        print("PASS PiP queue with inline surface detached, no full-file preload, autoplay disabled")
+
+        app.autoNext = true
+        app.preloadNext = true
+        let background = PlayerSession(request: PlaybackRequest(detail: detail), app: app)
+        background.start()
+        try await until("player before suspend") { background.player?.currentItem != nil }
+        let queue = background.player as! AVQueuePlayer
+        background.surfaceDisplayChanged(true)
+        try await until("ready before suspend") { queue.items().count == 2 }
+        let pending = queue.items()[1]
+        queue.advanceToNextItem()
+        background.suspend()
+        precondition(background.index == 1 && queue.currentItem === pending && queue.rate == 0)
+        background.stop()
+        try await until("background releases") { MediaPreparer.shared.pins == 0 && ProgressivePlayback.openStreams == 0 }
+        print("PASS suspend during queue advancement")
+
+        let stalled = PlayerSession(request: PlaybackRequest(detail: detail), app: app)
+        stalled.start()
+        try await until("player before stall") { stalled.player?.currentItem != nil }
+        let stuck = stalled.player as! AVQueuePlayer
+        stalled.surfaceDisplayChanged(true)
+        try await until("item before stall") { stuck.items().count == 2 }
+        stuck.advanceToNextItem()
+        try await until("adopted before stall") { stalled.index == 1 }
+        // Model a stopped playback clock after AVQueuePlayer advances. There is
+        // still autoplay intent, unlike a user pause through PlayerSession.
+        stuck.pause()
+        await stuck.seek(to: .zero, toleranceBefore: .zero, toleranceAfter: .zero)
+        let ticket = stalled.playID
+        let lookups = DramaAPI.shared.requests.filter { $0 == "2" }.count
+        try await until("resume pinned movie after stalled advancement") {
+            stalled.playID != ticket && stalled.isPlaying && stuck.currentTime().seconds > 0.1
+        }
+        precondition(stalled.index == 1 && DramaAPI.shared.requests.filter { $0 == "2" }.count == lookups)
+        stalled.stop()
+        try await until("recovered pin released") { MediaPreparer.shared.pins == 0 && ProgressivePlayback.openStreams == 0 }
+        print("PASS bounded recovery of stalled next episode without another lookup")
+
+        // No currentItem transition at all: the fallback must also reuse the pin.
+        let fallback = PlayerSession(request: PlaybackRequest(detail: detail), app: app)
+        fallback.start()
+        try await until("fallback player") { fallback.player?.currentItem != nil }
+        let delayed = fallback.player as! AVQueuePlayer
+        fallback.surfaceDisplayChanged(true)
+        try await until("ready before missing advancement") { delayed.items().count == 2 }
+        let count = DramaAPI.shared.requests.filter { $0 == "2" }.count
+        NotificationCenter.default.post(name: .AVPlayerItemDidPlayToEndTime, object: delayed.currentItem)
+        try await until("ordinary load after missing advancement") {
+            fallback.index == 1 && fallback.isPlaying && fallback.rendered
+        }
+        precondition(DramaAPI.shared.requests.filter { $0 == "2" }.count == count)
+        app.preloadNext = false
+        fallback.preferencesChanged()
+        DramaAPI.shared.cancelledID = "3"
+        fallback.load(index: 2)
+        try await until("cancelled response leaves loading state") { fallback.error != nil && !fallback.preparing }
+        fallback.stop()
+        try await until("all media released") { MediaPreparer.shared.pins == 0 && ProgressivePlayback.openStreams == 0 }
+        print("PASS missing queue advancement, disabling preloading and cancelled source request")
+    }
+}
