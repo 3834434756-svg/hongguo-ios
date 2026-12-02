@@ -79,6 +79,7 @@ private struct LibraryGrid: View {
     }
 
     var body: some View {
+        let entries = self.entries
         VStack(alignment: .leading, spacing: 20) {
                 if let error = library.storageError { FailureView(message: error) { library.reload() } }
                 if let owner {

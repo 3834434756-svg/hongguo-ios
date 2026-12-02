@@ -69,6 +69,11 @@ struct PlaybackRequest: Identifiable {
     let recordsLocalHistory: Bool
 }
 
+@MainActor @Observable
+final class TabSelection {
+    var index = 0
+}
+
 @MainActor
 final class AppModel: ObservableObject {
     @Published var theme: AppTheme { didSet { UserDefaults.standard.set(theme.rawValue, forKey: "theme") } }
@@ -89,7 +94,7 @@ final class AppModel: ObservableObject {
     }
     /// 弹幕参数快照；每一项落盘一次，键名与 Android 端保持同一语义（coverage 用千分数）。
     @Published var danmaku: DanmakuSettings { didSet { danmaku.store(in: .standard) } }
-    @Published var tab = 0
+    let tabSelection = TabSelection()
     @Published var systemDark = UITraitCollection.current.userInterfaceStyle == .dark
     @Published var playback: PlaybackRequest?
     @Published var openingDramaID: String?
@@ -114,7 +119,8 @@ final class AppModel: ObservableObject {
     }
     /// The scene's traits ignore the windows' override, so this always reads the real system setting.
     func refreshSystemAppearance() {
-        systemDark = (windowScene?.traitCollection ?? UITraitCollection.current).userInterfaceStyle == .dark
+        let dark = (windowScene?.traitCollection ?? UITraitCollection.current).userInterfaceStyle == .dark
+        if dark != systemDark { systemDark = dark }
     }
     func startAppearanceTracking() {
         refreshSystemAppearance()
@@ -217,14 +223,15 @@ final class CatalogLoader: ObservableObject {
     /// Call as a row appears. Requests the next page once it is within 12 of the end, so it is in the list before the
     /// user gets there. A failed page waits for the retry button, so a dead network cannot turn scrolling into a loop.
     func itemAppeared(_ drama: Drama, load: () -> Void) {
-        preloadCovers(after: drama)
-        guard hasMore, error == nil, !isLoading, dramas.suffix(12).contains(where: { $0.id == drama.id }) else { return }
+        guard let index = dramas.firstIndex(where: { $0.id == drama.id }) else { return }
+        preloadCovers(after: index)
+        guard hasMore, error == nil, !isLoading, index >= dramas.count - 12 else { return }
         load()
     }
 
     /// Fills URLCache, which AsyncImage reads, with the next covers (about 50 KB each, cacheable for a year).
-    func preloadCovers(after drama: Drama) {
-        guard let index = dramas.firstIndex(where: { $0.id == drama.id }) else { return }
+    func preloadCovers(after index: Int) {
+        guard dramas.indices.contains(index) else { return }
         for next in dramas[(index + 1)...].prefix(9) where preloadedCovers.insert(next.coverURL).inserted {
             guard let url = URL(string: next.coverURL), url.scheme == "https" else { continue }
             URLSession.shared.dataTask(with: url).resume()

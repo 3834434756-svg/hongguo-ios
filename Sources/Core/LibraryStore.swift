@@ -17,6 +17,15 @@ final class LibraryStore: ObservableObject {
     private var hiddenThrough: [String: Date] = [:]
     private var clearedThrough: Date?
 
+    private struct HistoryInputs: Equatable {
+        let guest: [LibraryEntry]
+        let account: [LibraryEntry]
+        let cloud: [LibraryEntry]
+        let hiddenThrough: [String: Date]
+        let clearedThrough: Date?
+    }
+    private var visibleHistoryCache: (inputs: HistoryInputs, entries: [LibraryEntry])?
+
     private struct Snapshot: Codable {
         var version: Int = 1
         var favorites: [LibraryEntry]
@@ -68,11 +77,16 @@ final class LibraryStore: ObservableObject {
     func visibleHistory(owner: String?, cloud: [LibraryEntry]) -> [LibraryEntry] {
         guard let owner else { return history }
         let scoped = historyStore(for: owner)
+        let inputs = HistoryInputs(guest: history, account: scoped.history, cloud: cloud,
+                                   hiddenThrough: scoped.hiddenThrough, clearedThrough: scoped.clearedThrough)
+        if let cached = scoped.visibleHistoryCache, cached.inputs == inputs { return cached.entries }
         let other = (history + cloud).filter {
             $0.updatedAt > max(scoped.clearedThrough ?? .distantPast, scoped.hiddenThrough[$0.id] ?? .distantPast)
         }
         // Stable sorting gives the scoped observation priority on ties. Each source retains its own storage limit.
-        return AccountRules.mergingHistory(scoped.history + other, limit: scoped.history.count + other.count)
+        let entries = AccountRules.mergingHistory(scoped.history + other, limit: scoped.history.count + other.count)
+        scoped.visibleHistoryCache = (inputs, entries)
+        return entries
     }
 
     func removeFromVisibleHistory(_ entry: LibraryEntry, owner: String?) {

@@ -9,6 +9,8 @@ struct AccountStats: Sendable {
 }
 
 enum AccountRules {
+    private static let whitespaceAndControls = CharacterSet.whitespacesAndNewlines.union(.controlCharacters)
+
     /// Account lists may contain only IDs/progress. Detail rows may also be incomplete.
     static func metadataDrama(row: [String: Any], video: [String: Any]) -> Drama? {
         func first(_ values: Any?...) -> String {
@@ -156,7 +158,7 @@ enum AccountRules {
         // A boolean/number must never become an authenticated identity through string conversion.
         guard let value = raw as? String, !value.isEmpty, value.count <= 1024,
               !["0","null","undefined","none"].contains(value.lowercased()),
-              !value.unicodeScalars.contains(where: { CharacterSet.whitespacesAndNewlines.union(.controlCharacters).contains($0) }) else { return nil }
+              !value.unicodeScalars.contains(where: whitespaceAndControls.contains) else { return nil }
         return value
     }
     static func websiteAuthenticated(_ reply: [String:Any]) -> Bool {
@@ -200,7 +202,7 @@ enum AccountRules {
     }
     static func safeImageURL(_ raw: Any?) -> String? {
         guard var value = raw as? String, value.count <= 2048,
-              !value.unicodeScalars.contains(where: { CharacterSet.whitespacesAndNewlines.union(.controlCharacters).contains($0) }) else { return nil }
+              !value.unicodeScalars.contains(where: whitespaceAndControls.contains) else { return nil }
         if value.hasPrefix("//") { value = "https:" + value }
         else if value.lowercased().hasPrefix("http://") { value = "https://" + value.dropFirst(7) }
         guard let url = URL(string: value), url.scheme?.lowercased() == "https", let host = url.host, !host.isEmpty, url.user == nil else { return nil }

@@ -215,7 +215,8 @@ private struct ImmersiveFeed: View {
     private var isLast: Bool { index >= loader.dramas.count - 1 }
 
     private func prefetch() {
-        if loader.dramas.indices.contains(index) { loader.preloadCovers(after: loader.dramas[index]) }
+        let index = self.index
+        loader.preloadCovers(after: index)
         if index >= loader.dramas.count - 3 && loader.hasMore && loader.error == nil && !loader.isLoading { load(false) }
     }
 

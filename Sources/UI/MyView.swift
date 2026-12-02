@@ -134,10 +134,10 @@ struct MyView: View {
     private func bentoSection(width: CGFloat) -> some View {
         let posterWidth = min((width - 12) * 0.54, 168)
         let cardHeight = max(210, posterWidth / 0.7)
-        let latest = visibleHistory.first
+        let history = visibleHistory
 
         return HStack(spacing: 12) {
-            continueWatchingCard(latest: latest)
+            continueWatchingCard(latest: history.first)
                 .frame(width: posterWidth, height: cardHeight)
 
             VStack(spacing: 12) {
@@ -150,7 +150,7 @@ struct MyView: View {
                 )
                 statTile(
                     title: "观看历史",
-                    count: visibleHistory.count,
+                    count: history.count,
                     symbol: "clock.arrow.circlepath",
                     tint: .blue,
                     destination: PlayHistoryView()
@@ -173,7 +173,7 @@ struct MyView: View {
             .accessibilityIdentifier("my.continueWatching")
         } else {
             Button {
-                model.tab = 0
+                model.tabSelection.index = 0
             } label: {
                 ContinueWatchingSurface(entry: nil)
             }
