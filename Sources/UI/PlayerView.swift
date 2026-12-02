@@ -12,6 +12,7 @@ struct PlayerScreen: View {
     @ObservedObject private var model: AppModel
     @StateObject private var session: PlayerSession
     @StateObject private var surface = PlayerSurface()
+    @StateObject private var volumeController = SystemVolumeController()
     @State private var episodesVisible = false
     @State private var speedsVisible = false
     @State private var danmakuVisible = false
@@ -36,6 +37,12 @@ struct PlayerScreen: View {
     @State private var seekDragStart: Double?
     /// Set when the episode changed under a hold-then-drag; the rest of that gesture moves nothing.
     @State private var seekDragAbandoned = false
+    /// Active landscape brightness/volume HUD state.
+    @State private var gestureHudKind: LandscapeGestureKind?
+    @State private var gestureHudLevel: Double = 0
+    @State private var verticalGestureActive = false
+    @State private var verticalGestureStart: Double = 0
+    @State private var gestureHudHideTask: Task<Void, Never>?
     /// Holding for 2× hides the same elements, for as long as the hold lasts.
     private var chromeHidden: Bool { touchLocked || cleanScreen || session.holding }
     private var loadingPhase: PlayerLoadingPhase { PlayerLoadingPhase(ticket: session.playID, rendered: session.rendered) }
@@ -53,13 +60,25 @@ struct PlayerScreen: View {
     var body: some View {
         GeometryReader { geometry in
             ZStack {
+                SystemVolumeBridgeView(controller: volumeController)
+                    .frame(width: 0, height: 0)
+                    .allowsHitTesting(false)
+                    .accessibilityHidden(true)
                 VStack(spacing: 0) {
                     // The insets keep touches near the controls from reaching the picture; with the controls gone the whole screen responds.
                     Color.clear.frame(height: cleanScreen ? 0 : (geometry.size.height < 420 ? 58 : 70)).allowsHitTesting(false)
-                    VideoGestureView(enabled: !touchLocked && !sliding && !episodesVisible && !speedsVisible && !detailVisible && (!session.scrubbing || seekDragStart != nil),
+                    VideoGestureView(enabled: !touchLocked && !sliding && !episodesVisible && !speedsVisible && !danmakuVisible && !detailVisible && (!session.scrubbing || seekDragStart != nil),
+                                     landscape: landscape,
+                                     canSeek: session.player != nil && session.rendered && session.duration > 0 && session.error == nil,
+                                     gestureSettings: model.playerGestures,
                                      tap: videoTapped, doubleTap: videoDoubleTapped, holdBegan: { seekDragAbandoned = false; session.beginHold() }, holdEnded: session.endHold,
                                      dragChanged: dragChanged, dragEnded: dragEnded, dragCancelled: dragCancelled,
+                                     seekBegan: { seekDragAbandoned = false; seekDragChanged(0) },
                                      seekChanged: seekDragChanged, seekEnded: seekDragEnded, seekCancelled: seekDragCancelled,
+                                     landscapeVerticalBegan: landscapeVerticalBegan,
+                                     landscapeVerticalChanged: landscapeVerticalChanged,
+                                     landscapeVerticalEnded: landscapeVerticalEnded,
+                                     landscapeVerticalCancelled: landscapeVerticalCancelled,
                                      pinched: { if !landscape { cleanScreen = $0 } })
                         .accessibilityElement().accessibilityLabel("视频画面").accessibilityHint((session.isPlaying ? "轻点暂停" : "轻点继续播放") + "，长按后左右拖动调整进度" + (landscape ? "" : "，上下拖动切换剧集")).accessibilityAddTraits(.isButton)
                         .accessibilityAction { session.toggle() }
@@ -70,6 +89,9 @@ struct PlayerScreen: View {
                 }.ignoresSafeArea(edges: cleanScreen ? .all : []).allowsHitTesting(!touchLocked).accessibilityHidden(touchLocked).zIndex(1)
                 if let start = seekDragStart, session.duration > 0 {
                     SeekDragBadge(target: session.previewPosition, duration: session.duration, delta: session.previewPosition - start)
+                        .allowsHitTesting(false).transition(.opacity).zIndex(1.7)
+                } else if let hudKind = gestureHudKind, landscape, !touchLocked, !surface.pipActive {
+                    PlayerGestureHud(kind: hudKind, level: gestureHudLevel)
                         .allowsHitTesting(false).transition(.opacity).zIndex(1.7)
                 }
                 // 长按加速：控制栏淡出后，顶部中央提示加速进行中；开始拖动时由 SeekDragBadge 接管。
@@ -144,7 +166,7 @@ struct PlayerScreen: View {
                 surface.closedInBackground = { session.suspend() }
                 session.onSlide = { target in slide(to: target) }; session.start()
             }
-            .onDisappear { session.stop(); surface.unbind(); InterfaceOrientationLock.lock(InterfaceOrientationLock.free, rotate: false) }
+            .onDisappear { gestureHudHideTask?.cancel(); volumeController.cleanup(); session.stop(); surface.unbind(); InterfaceOrientationLock.lock(InterfaceOrientationLock.free, rotate: false) }
             // Only a real move to the background pauses: an episode that is playing then goes on in the small window
             // (the system starts it as the app leaves), and anything else stops as before.
             .onChange(of: scenePhase) { _, phase in
@@ -154,8 +176,8 @@ struct PlayerScreen: View {
                     if UIApplication.shared.applicationState == .background, !surface.pipActive, !surface.pipStarting { session.suspend() }
                 }
             }
-            .onChange(of: landscape) { _, _ in touchLocked = false; cleanScreen = false }
-            .onChange(of: touchLocked) { _, _ in cleanScreen = false; session.endHold() }
+            .onChange(of: landscape) { _, _ in touchLocked = false; cleanScreen = false; clearLandscapeGestureHud() }
+            .onChange(of: touchLocked) { _, _ in cleanScreen = false; session.endHold(); clearLandscapeGestureHud() }
             .task(id: loadingPhase) { [phase = loadingPhase] in
                 guard session.switchedEpisode || session.seamlessTransition else { return }
                 try? await Task.sleep(for: .milliseconds(300))
@@ -166,12 +188,15 @@ struct PlayerScreen: View {
             .onChange(of: session.index) { _, _ in if seekDragStart != nil { seekDragCancelled(); seekDragAbandoned = true } }
             // In full screen the controls step aside after a few seconds of playback.
             .task(id: autoHideKey) {
-                guard landscape, !touchLocked, !cleanScreen, !voiceOver, !switchControl, session.isPlaying, !session.scrubbing, !episodesVisible, !speedsVisible, !danmakuVisible, !detailVisible else { return }
+                guard landscape, !touchLocked, !cleanScreen, !voiceOver, !switchControl, session.isPlaying, !session.scrubbing, !verticalGestureActive, !episodesVisible, !speedsVisible, !danmakuVisible, !detailVisible else { return }
                 try? await Task.sleep(for: .seconds(4))
                 if !Task.isCancelled { cleanScreen = true }
             }
-            .onChange(of: episodesVisible) { _, shown in if shown { session.endHold() } }
-            .onChange(of: speedsVisible) { _, shown in if shown { session.endHold() } }
+            .onChange(of: episodesVisible) { _, shown in if shown { session.endHold(); clearLandscapeGestureHud() } }
+            .onChange(of: speedsVisible) { _, shown in if shown { session.endHold(); clearLandscapeGestureHud() } }
+            .onChange(of: danmakuVisible) { _, shown in if shown { session.endHold(); clearLandscapeGestureHud() } }
+            .onChange(of: detailVisible) { _, shown in if shown { session.endHold(); clearLandscapeGestureHud() } }
+            .onChange(of: surface.pipActive) { _, active in if active { clearLandscapeGestureHud() } }
             .onChange(of: session.app.preloadNext) { _, _ in session.preferencesChanged() }
             .onChange(of: session.app.autoNext) { _, _ in session.preferencesChanged() }
             // Anything the viewer has to act on brings the controls back: an error, the end of the last episode, a pause they did not ask for.
@@ -216,6 +241,81 @@ struct PlayerScreen: View {
         session.endDragSeek(from: start, commit: false)
     }
 
+    private func landscapeVerticalBegan(_ kind: LandscapeGestureKind) {
+        guard landscape, !touchLocked, !surface.pipActive, seekDragStart == nil, !session.holding else { return }
+        gestureHudHideTask?.cancel()
+        gestureHudHideTask = nil
+        let start: Double
+        switch kind {
+        case .brightness:
+            start = SystemBrightnessController.currentLevel()
+        case .volume:
+            volumeController.beginGesture()
+            start = volumeController.currentLevel()
+        case .horizontalSeek:
+            return
+        }
+        verticalGestureStart = start
+        verticalGestureActive = true
+        gestureHudKind = kind
+        gestureHudLevel = start
+    }
+
+    private func landscapeVerticalChanged(_ kind: LandscapeGestureKind, _ totalDy: CGFloat) {
+        guard verticalGestureActive, landscape, !touchLocked else { return }
+        let next = PlayerGestureRules.adjustedVerticalLevel(
+            startLevel: verticalGestureStart,
+            totalDy: Double(totalDy),
+            containerHeight: Double(max(pageHeight, 1)),
+            maxSpan: 360
+        )
+        let applied: Double
+        switch kind {
+        case .brightness:
+            applied = SystemBrightnessController.setLevel(next)
+        case .volume:
+            applied = volumeController.setLevel(next)
+        case .horizontalSeek:
+            return
+        }
+        gestureHudKind = kind
+        gestureHudLevel = applied
+    }
+
+    private func landscapeVerticalEnded() {
+        guard verticalGestureActive else { return }
+        let wasVolume = gestureHudKind == .volume
+        verticalGestureActive = false
+        if wasVolume { volumeController.endGesture() }
+        scheduleGestureHudHide()
+    }
+
+    private func landscapeVerticalCancelled() {
+        let wasVolume = gestureHudKind == .volume
+        verticalGestureActive = false
+        if wasVolume { volumeController.endGesture() }
+        scheduleGestureHudHide()
+    }
+
+    private func scheduleGestureHudHide() {
+        gestureHudHideTask?.cancel()
+        gestureHudHideTask = Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(750))
+            guard !Task.isCancelled, !verticalGestureActive else { return }
+            withAnimation(.easeOut(duration: 0.18)) {
+                gestureHudKind = nil
+            }
+        }
+    }
+
+    private func clearLandscapeGestureHud() {
+        gestureHudHideTask?.cancel()
+        gestureHudHideTask = nil
+        if gestureHudKind == .volume { volumeController.endGesture() }
+        verticalGestureActive = false
+        gestureHudKind = nil
+    }
+
     private func openDetail() {
         resumeAfterDetail = session.isPlaying
         if session.isPlaying { session.pause() }
@@ -228,7 +328,7 @@ struct PlayerScreen: View {
         resumeAfterDetail = false
     }
 
-    private var autoHideKey: String { "\(landscape)-\(cleanScreen)-\(session.isPlaying)-\(session.scrubbing)-\(episodesVisible || speedsVisible || danmakuVisible || detailVisible)-\(touchLocked)-\(voiceOver || switchControl)" }
+    private var autoHideKey: String { "\(landscape)-\(cleanScreen)-\(session.isPlaying)-\(session.scrubbing)-\(verticalGestureActive)-\(episodesVisible || speedsVisible || danmakuVisible || detailVisible)-\(touchLocked)-\(voiceOver || switchControl)" }
 
     /// 全屏观看 holds landscape; leaving it holds portrait until the player closes, even with the phone held sideways.
     private func enterFullScreen() { InterfaceOrientationLock.lock(.landscape, rotate: true) }
@@ -357,6 +457,9 @@ struct PlayerScreen: View {
                     Text("第 \(visibleEpisode.index) 集 / 共 \(session.detail.episodes.count) 集").font(.caption).foregroundStyle(.white.opacity(0.7))
                 }.frame(maxWidth: .infinity, minHeight: 44, alignment: .leading).contentShape(Rectangle())
             }.accessibilityLabel("\(session.detail.drama.title)，第 \(visibleEpisode.index) 集").accessibilityHint("打开短剧详情").accessibilityIdentifier("player.dramaTitle")
+            if landscape {
+                PlayerSystemStatusView()
+            }
             Menu {
                 Picker("清晰度", selection: Binding(get: { model.playbackQuality }, set: { session.setQuality($0) })) {
                     ForEach(PlaybackQuality.options, id: \.self) { quality in
@@ -476,6 +579,9 @@ private struct EpisodePlaceholder: View {
 
 private struct VideoGestureView: UIViewRepresentable {
     let enabled: Bool
+    let landscape: Bool
+    let canSeek: Bool
+    let gestureSettings: PlayerGestureSettings
     /// Where the tap landed across the picture, 0 at the left edge and 1 at the right.
     let tap: (CGFloat) -> Void
     let doubleTap: (CGFloat) -> Void
@@ -485,23 +591,30 @@ private struct VideoGestureView: UIViewRepresentable {
     let dragEnded: (CGFloat, CGFloat) -> Void
     let dragCancelled: () -> Void
     /// A sideways drag as a fraction of the width, negative to the left.
+    let seekBegan: () -> Void
     let seekChanged: (CGFloat) -> Void
     let seekEnded: (CGFloat) -> Void
     let seekCancelled: () -> Void
+    /// Landscape vertical swipe for brightness or volume.
+    let landscapeVerticalBegan: (LandscapeGestureKind) -> Void
+    let landscapeVerticalChanged: (LandscapeGestureKind, CGFloat) -> Void
+    let landscapeVerticalEnded: () -> Void
+    let landscapeVerticalCancelled: () -> Void
     /// true for fingers moving apart, false for fingers moving together. Fires once per gesture.
     let pinched: (Bool) -> Void
     func makeCoordinator() -> Coordinator { Coordinator(self) }
     func makeUIView(context: Context) -> UIView {
         let view = UIView(); view.backgroundColor = .clear
-        let hold = UILongPressGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.hold(_:))); hold.minimumPressDuration = 0.35; hold.allowableMovement = 18
+        let hold = UILongPressGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.hold(_:))); hold.minimumPressDuration = 0.35; hold.allowableMovement = 18; hold.delegate = context.coordinator
         // A single tap waits for the double tap to fail (about a quarter second), so a double tap does not also toggle the controls.
         let doubleTap = UITapGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.doubleTapped(_:))); doubleTap.numberOfTapsRequired = 2; doubleTap.require(toFail: hold)
         let tap = UITapGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.tapped(_:))); tap.require(toFail: hold); tap.require(toFail: doubleTap)
-        // A vertical pan replaces the old one-shot swipes so the page follows the finger. While a hold is active the
-        // pan cannot start, and a pan that starts first makes the hold fail, so 2x and paging never mix. A sideways
-        // drag is not a pan at all: the progress moves only by moving the finger after the hold has begun.
+        // Portrait vertical pan drives episode paging; landscape pan drives configurable brightness, volume and direct seek.
+        // Hold and pan are mutually exclusive via delegate checks so 2× acceleration and drag gestures never overlap.
         let pan = UIPanGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.panned(_:))); pan.maximumNumberOfTouches = 1; pan.delegate = context.coordinator
         let pinch = UIPinchGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.pinchChanged(_:)))
+        context.coordinator.holdRecognizer = hold
+        context.coordinator.panRecognizer = pan
         let recognizers: [UIGestureRecognizer] = [hold, doubleTap, tap, pan, pinch]
         recognizers.forEach { $0.isEnabled = enabled; view.addGestureRecognizer($0) }
         return view
@@ -515,10 +628,13 @@ private struct VideoGestureView: UIViewRepresentable {
     static func dismantleUIView(_ uiView: UIView, coordinator: Coordinator) { coordinator.parent.holdEnded() }
     @MainActor final class Coordinator: NSObject, UIGestureRecognizerDelegate {
         var parent: VideoGestureView
+        weak var holdRecognizer: UILongPressGestureRecognizer?
+        weak var panRecognizer: UIPanGestureRecognizer?
         private var pinchDecided = false
         /// Where the finger was when the hold began, then where the seek began once it moved past the threshold.
         private var holdAnchorX: CGFloat?
         private var holdSeeking = false
+        private var activeLandscapeKind: LandscapeGestureKind?
         init(_ parent: VideoGestureView) { self.parent = parent }
         @objc func pinchChanged(_ gesture: UIPinchGestureRecognizer) {
             if gesture.state == .began { pinchDecided = false }
@@ -562,6 +678,43 @@ private struct VideoGestureView: UIViewRepresentable {
         static let seekThreshold: CGFloat = 10
         @objc func panned(_ gesture: UIPanGestureRecognizer) {
             guard let view = gesture.view else { return }
+            if let kind = activeLandscapeKind {
+                switch kind {
+                case .horizontalSeek:
+                    let width = max(view.bounds.width, 1)
+                    switch gesture.state {
+                    case .began:
+                        gesture.setTranslation(.zero, in: view)
+                        UISelectionFeedbackGenerator().selectionChanged()
+                        parent.seekBegan()
+                    case .changed:
+                        parent.seekChanged(gesture.translation(in: view).x / width)
+                    case .ended:
+                        parent.seekEnded(gesture.translation(in: view).x / width)
+                        activeLandscapeKind = nil
+                    case .cancelled, .failed:
+                        parent.seekCancelled()
+                        activeLandscapeKind = nil
+                    default: break
+                    }
+                case .brightness, .volume:
+                    switch gesture.state {
+                    case .began:
+                        gesture.setTranslation(.zero, in: view)
+                        parent.landscapeVerticalBegan(kind)
+                    case .changed:
+                        parent.landscapeVerticalChanged(kind, gesture.translation(in: view).y)
+                    case .ended:
+                        parent.landscapeVerticalEnded()
+                        activeLandscapeKind = nil
+                    case .cancelled, .failed:
+                        parent.landscapeVerticalCancelled()
+                        activeLandscapeKind = nil
+                    default: break
+                    }
+                }
+                return
+            }
             switch gesture.state {
             case .began, .changed: parent.dragChanged(gesture.translation(in: view).y)
             case .ended: parent.dragEnded(gesture.translation(in: view).y, gesture.velocity(in: view).y)
@@ -570,11 +723,57 @@ private struct VideoGestureView: UIViewRepresentable {
             }
         }
         func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+            if gestureRecognizer === holdRecognizer {
+                return (panRecognizer?.state ?? .possible) == .possible
+            }
             guard let pan = gestureRecognizer as? UIPanGestureRecognizer, let view = pan.view else { return true }
-            // A second finger makes this a pinch rather than a page drag or a seek.
+            guard (holdRecognizer?.state ?? .possible) == .possible else { return false }
+            // A second finger makes this a pinch rather than a page drag or a landscape adjustment.
             guard pan.numberOfTouches <= 1 else { return false }
+            if !parent.landscape {
+                activeLandscapeKind = nil
+                let velocity = pan.velocity(in: view)
+                return abs(velocity.y) > abs(velocity.x)
+            }
+            let translation = pan.translation(in: view)
+            let location = pan.location(in: view)
+            let startInView = CGPoint(x: location.x - translation.x, y: location.y - translation.y)
+            let boundsView = view.window ?? view
+            let startInBounds = view.convert(startInView, to: boundsView)
+            let safe = boundsView.safeAreaInsets
+            guard PlayerGestureRules.mayStartLandscapeDrag(
+                downX: Double(startInBounds.x),
+                downY: Double(startInBounds.y),
+                width: Double(boundsView.bounds.width),
+                height: Double(boundsView.bounds.height),
+                leftEdge: Double(max(safe.left, 20)),
+                rightEdge: Double(max(safe.right, 20)),
+                topEdge: Double(max(safe.top + 12, 44)),
+                bottomEdge: Double(max(safe.bottom + 8, 32))
+            ) else {
+                activeLandscapeKind = nil
+                return false
+            }
             let velocity = pan.velocity(in: view)
-            return abs(velocity.y) > abs(velocity.x)
+            let useTranslation = abs(translation.x) > 1 || abs(translation.y) > 1
+            let dx = useTranslation ? Double(translation.x) : Double(velocity.x)
+            let dy = useTranslation ? Double(translation.y) : Double(velocity.y)
+            guard let kind = PlayerGestureRules.resolveLandscapeGestureKind(
+                downX: Double(startInBounds.x),
+                width: Double(boundsView.bounds.width),
+                dx: dx,
+                dy: dy,
+                settings: parent.gestureSettings
+            ) else {
+                activeLandscapeKind = nil
+                return false
+            }
+            if kind == .horizontalSeek && !parent.canSeek {
+                activeLandscapeKind = nil
+                return false
+            }
+            activeLandscapeKind = kind
+            return true
         }
     }
 }

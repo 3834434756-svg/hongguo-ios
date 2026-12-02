@@ -89,7 +89,7 @@ struct SettingsView: View {
                 } label: {
                     SettingsHubRow(
                         title: "播放设置",
-                        subtitle: "连播、画中画、画质、倍速与弹幕",
+                        subtitle: "连播、画中画、画质、倍速、弹幕与手势",
                         status: PlaybackSpeed.label(model.speed),
                         symbol: "play.fill",
                         tint: .blue
@@ -453,6 +453,33 @@ struct PlaybackSettingsView: View {
                 Text("弹幕")
             } footer: {
                 Text("播放页仍可随时微调显示区域、字号、透明度、速度与密度。")
+            }
+
+            Section {
+                Picker("左侧上下滑动", selection: $model.playerGestures.leftVertical) {
+                    ForEach(LandscapeVerticalGesture.allCases) { option in
+                        Text(option.label).tag(option)
+                    }
+                }
+                .accessibilityIdentifier("settings.gesture.left")
+
+                Picker("右侧上下滑动", selection: $model.playerGestures.rightVertical) {
+                    ForEach(LandscapeVerticalGesture.allCases) { option in
+                        Text(option.label).tag(option)
+                    }
+                }
+                .accessibilityIdentifier("settings.gesture.right")
+
+                Picker("横向左右滑动", selection: $model.playerGestures.horizontal) {
+                    ForEach(LandscapeHorizontalGesture.allCases) { option in
+                        Text(option.label).tag(option)
+                    }
+                }
+                .accessibilityIdentifier("settings.gesture.horizontal")
+            } header: {
+                Text("横屏手势设置")
+            } footer: {
+                Text("仅横屏全屏播放时生效，竖屏仍保持上下滑切集。长按画面仍可临时加速，长按后左右拖动可随时调节进度。")
             }
         }
         .scrollContentBackground(.hidden)

@@ -89,6 +89,8 @@ final class AppModel: ObservableObject {
     }
     /// 弹幕参数快照；每一项落盘一次，键名与 Android 端保持同一语义（coverage 用千分数）。
     @Published var danmaku: DanmakuSettings { didSet { danmaku.store(in: .standard) } }
+    /// 横屏播放手势偏好；竖屏保持原有上下滑切集与长按后拖动调进度。
+    @Published var playerGestures: PlayerGestureSettings { didSet { playerGestures.store(in: .standard) } }
     @Published var tab = 0
     @Published var systemDark = UITraitCollection.current.userInterfaceStyle == .dark
     @Published var playback: PlaybackRequest?
@@ -137,6 +139,7 @@ final class AppModel: ObservableObject {
         speed = PlaybackSpeed.normalize(saved)
         playbackQuality = PlaybackQuality.normalize(defaults.string(forKey: "playbackQuality"))
         danmaku = DanmakuSettings.load(from: defaults)
+        playerGestures = PlayerGestureSettings.load(from: defaults)
     }
 
     /// Stores every danmaku preference at once; values are clamped before they reach disk.
@@ -148,9 +151,6 @@ final class AppModel: ObservableObject {
             ?? library.favorites.first { $0.id == id }
     }
 
-    func play(_ detail: DramaDetail, index: Int? = nil, resume: LibraryEntry? = nil, recordsLocalHistory: Bool? = nil) {
-        guard !detail.episodes.isEmpty else { openError = "这部剧暂时没有可播放剧集。"; return }
-        let entry = resume ?? progress(for: detail.drama.id)
     /// Unified favorite state: guest uses device storage; signed-in merges cloud and pre-login device favorites.
     func isFavorite(_ drama: Drama) -> Bool {
         let account = AccountService.shared
@@ -202,6 +202,9 @@ final class AppModel: ObservableObject {
         }
     }
 
+    func play(_ detail: DramaDetail, index: Int? = nil, resume: LibraryEntry? = nil, recordsLocalHistory: Bool? = nil) {
+        guard !detail.episodes.isEmpty else { openError = "这部剧暂时没有可播放剧集。"; return }
+        let entry = resume ?? progress(for: detail.drama.id)
         let selected = index ?? entry?.resumeIndex(in: detail.episodes) ?? 0
         let bounded = min(max(selected, 0), detail.episodes.count - 1)
         let savedPosition = entry.map { !$0.completed && ($0.episodeID == detail.episodes[bounded].id || $0.episodeIndex == detail.episodes[bounded].index) ? $0.position : 0 } ?? 0
