@@ -151,6 +151,57 @@ final class AppModel: ObservableObject {
     func play(_ detail: DramaDetail, index: Int? = nil, resume: LibraryEntry? = nil, recordsLocalHistory: Bool? = nil) {
         guard !detail.episodes.isEmpty else { openError = "这部剧暂时没有可播放剧集。"; return }
         let entry = resume ?? progress(for: detail.drama.id)
+    /// Unified favorite state: guest uses device storage; signed-in merges cloud and pre-login device favorites.
+    func isFavorite(_ drama: Drama) -> Bool {
+        let account = AccountService.shared
+        return library.isFavorite(drama) || (account.historyOwner != nil && account.isFavorite(drama))
+    }
+
+    func isFavoriteBusy(_ drama: Drama) -> Bool {
+        AccountService.shared.favoriteBusyIDs.contains(drama.id)
+    }
+
+    func isFavoritePending(_ drama: Drama) -> Bool {
+        AccountService.shared.pendingFavorites.contains(drama.id)
+    }
+
+    var visibleFavorites: [LibraryEntry] {
+        let account = AccountService.shared
+        guard let owner = account.historyOwner else { return library.favorites }
+        let history = library.visibleHistory(owner: owner, cloud: account.history)
+        return library.visibleFavorites(cloud: account.favorites, progress: history)
+    }
+
+    /// Toggles the single unified favorite: signed-in writes go to cloud; removing clears both cloud and local.
+    func toggleFavorite(_ drama: Drama) {
+        let account = AccountService.shared
+        if account.pendingFavorites.contains(drama.id) {
+            Task { await account.refresh() }
+            return
+        }
+        if isFavorite(drama) {
+            removeFavorite(drama)
+        } else if account.authenticated {
+            Task { await account.setFavorite(drama, add: true) }
+        } else {
+            library.toggleFavorite(drama)
+        }
+    }
+
+    func removeFavorite(_ drama: Drama) {
+        let account = AccountService.shared
+        let onDevice = library.isFavorite(drama)
+        let inAccount = account.historyOwner != nil && (account.isFavorite(drama) || account.pendingFavorites.contains(drama.id))
+        if onDevice { library.removeFavorite(id: drama.id) }
+        if inAccount {
+            if account.authenticated {
+                Task { await account.setFavorite(drama, add: false) }
+            } else if !onDevice {
+                openError = "当前未连接红果账号，请重新验证后再取消该收藏。"
+            }
+        }
+    }
+
         let selected = index ?? entry?.resumeIndex(in: detail.episodes) ?? 0
         let bounded = min(max(selected, 0), detail.episodes.count - 1)
         let savedPosition = entry.map { !$0.completed && ($0.episodeID == detail.episodes[bounded].id || $0.episodeIndex == detail.episodes[bounded].index) ? $0.position : 0 } ?? 0

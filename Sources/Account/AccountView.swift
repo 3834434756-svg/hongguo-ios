@@ -39,7 +39,7 @@ struct AccountView: View {
         .alert("退出红果账号？", isPresented: $showLogout) {
             Button("退出", role: .destructive) { account.logout() }
             Button("取消", role: .cancel) { }
-        } message: { Text("将清理本机账号缓存，不会删除本机收藏与历史，也不会操作官方账号的数据。") }
+        } message: { Text("将清理本机登录态并停止云端同步，未登录时的记录会继续保留，不会操作官方账号的数据。") }
         .task { if account.hasCredentials && !account.authenticated { await account.verify() } }
         .onDisappear { webLogin.cancel() }
         .refreshable { if account.authenticated { await account.refresh() } else { await account.verify() } }
@@ -100,13 +100,13 @@ struct AccountView: View {
     }
 
     private var accountFootnote: some View {
-        Text("历史每次读取最近 50 部，历史与收藏各缓存最多 200 部，预约分类各读取 20 部，不代表完整云端备份。\n“同步此后观看进度”默认关闭，开启后只同步此后实际播放的集数和位置，本机旧历史不会上传。退出账号不会删除本机收藏与历史。")
+        Text("历史每次读取最近 50 部，历史与收藏各缓存最多 200 部，预约分类各读取 20 部，不代表完整云端备份。\n“同步此后观看进度”默认关闭，开启后只同步此后实际播放的集数和位置，未登录时的旧记录不会自动上传。退出账号不会操作官方账号的数据。")
             .font(.caption2).lineSpacing(3).foregroundStyle(model.appearance.muted)
     }
 
     private var accountMenu: some View {
         Menu {
-            Button("刷新账号片单", systemImage: "arrow.clockwise") { Task { await account.refresh() } }.disabled(account.busy)
+            Button("刷新账号数据", systemImage: "arrow.clockwise") { Task { await account.refresh() } }.disabled(account.busy)
             Toggle("同步此后观看进度", systemImage: "arrow.triangle.2.circlepath", isOn: $account.progressUploadsEnabled)
             Button("重新验证账号", systemImage: "checkmark.shield") { Task { await account.verify() } }.disabled(account.busy)
             Button("导入本人的登录态", systemImage: "key.horizontal") { showImport = true }.disabled(account.busy)
@@ -130,7 +130,7 @@ struct AccountView: View {
                     VStack(spacing: 8) {
                         Image("BrandLogo").resizable().scaledToFit().frame(width: 56, height: 56).accessibilityHidden(true)
                         Text("登录红果账号").font(.title3.bold()).foregroundStyle(model.appearance.ink)
-                        Text("查看账号收藏、历史与预约，本机记录单独保留").font(.footnote).foregroundStyle(model.appearance.muted)
+                        Text("登录后可同步收藏、观看历史、点赞与预约").font(.footnote).foregroundStyle(model.appearance.muted)
                         if account.busy { ProgressView().padding(.top, 4) }
                         if let message = account.message { Text(message).font(.footnote).foregroundStyle(model.appearance.muted).multilineTextAlignment(.center) }
                     }.frame(maxWidth: .infinity).padding(.vertical, 4)
@@ -152,7 +152,7 @@ struct AccountView: View {
                     Button("退出账号", systemImage: "rectangle.portrait.and.arrow.right", role: .destructive) { showLogout = true }
                 }
             } footer: {
-                Text("官网会话与手机云账号分别验证，只有云账号连接后才能读取账号片单。本机收藏和历史始终独立保存。")
+                Text("官网会话与手机云账号分别验证，只有云账号连接后才能同步收藏与观看历史。")
             }
             }
             if !account.authenticated {
@@ -162,7 +162,7 @@ struct AccountView: View {
             Section {
                 Button("导入本人的登录态", systemImage: "key.horizontal") { showImport = true }.disabled(account.busy)
             } header: { Text("高级选项") } footer: {
-                Text("登录态仅加密保存在这台设备。退出账号不会删除本机收藏与历史，也不会操作官方账号的数据。")
+                Text("登录态仅加密保存在这台设备。退出账号仅清理本机登录态，不会操作官方账号的数据。")
             }
         }
     }
@@ -173,6 +173,7 @@ struct AccountPosterLists: View {
     /// 播放历史 shows this one list, without the section picker.
     var fixedSection: Int?
     @EnvironmentObject private var model: AppModel
+    @EnvironmentObject private var library: LibraryStore
     @ObservedObject private var account = AccountService.shared
     @State private var selected: Int
     @State private var opening: PosterTarget?
@@ -184,14 +185,15 @@ struct AccountPosterLists: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
             if fixedSection == nil {
-                Picker("账户片单", selection: $selected) {
+                Picker("我的记录", selection: $selected) {
                     Text("历史").tag(1); Text("收藏").tag(0); Text("点赞").tag(3); Text("预约").tag(2)
                 }.pickerStyle(.segmented)
             }
             let section = fixedSection ?? selected
             if section == 0 {
-                if account.favorites.isEmpty { empty("暂无已读取的账户收藏") }
-                else { posterGrid(account.favorites.map { ($0, nil, nil, true) }) }
+                let favorites = model.visibleFavorites
+                if favorites.isEmpty { empty("暂无收藏的剧集") }
+                else { posterGrid(favorites.map { ($0.drama, $0.progressLabel, $0.episodeID.isEmpty ? nil : $0, true) }) }
             } else if section == 1 {
                 if account.history.isEmpty { empty("暂无已读取的账户历史") }
                 else { posterGrid(account.history.map { ($0.drama, "第 \($0.episodeIndex) 集 · \(Int($0.position) / 60):\(String(format: "%02d", Int($0.position) % 60))", $0, true) }) }

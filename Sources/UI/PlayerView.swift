@@ -8,6 +8,7 @@ struct PlayerScreen: View {
     @Environment(\.accessibilityVoiceOverEnabled) private var voiceOver
     @Environment(\.accessibilitySwitchControlEnabled) private var switchControl
     @EnvironmentObject private var library: LibraryStore
+    @ObservedObject private var account = AccountService.shared
     @ObservedObject private var model: AppModel
     @StateObject private var session: PlayerSession
     @StateObject private var surface = PlayerSurface()
@@ -375,7 +376,17 @@ struct PlayerScreen: View {
             if surface.pipPossible {
                 Button { if surface.pipActive { surface.stopPictureInPicture() } else { surface.startPictureInPicture() } } label: { Image(systemName: surface.pipActive ? "pip.exit" : "pip.enter").font(.title3).frame(width: 40, height: 44) }.accessibilityLabel(surface.pipActive ? "退出小窗" : "小窗播放").accessibilityIdentifier("player.pip")
             }
-            Button { library.toggleFavorite(session.detail.drama) } label: { Image(systemName: library.isFavorite(session.detail.drama) ? "star.fill" : "star").font(.title3).foregroundStyle(library.isFavorite(session.detail.drama) ? .yellow : .white).frame(width: 44, height: 44) }.accessibilityLabel(library.isFavorite(session.detail.drama) ? "取消本机收藏" : "添加本机收藏")
+            let favorited = model.isFavorite(session.detail.drama)
+            let favBusy = model.isFavoriteBusy(session.detail.drama)
+            Button { model.toggleFavorite(session.detail.drama) } label: {
+                if favBusy {
+                    ProgressView().tint(.white).frame(width: 44, height: 44)
+                } else {
+                    Image(systemName: favorited ? "star.fill" : "star").font(.title3).foregroundStyle(favorited ? .yellow : .white).frame(width: 44, height: 44)
+                }
+            }
+            .disabled(favBusy)
+            .accessibilityLabel(favorited ? "取消收藏" : "收藏")
         }.buttonStyle(.plain)
     }
 

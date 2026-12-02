@@ -39,11 +39,10 @@ struct RootView: View {
 
     // Kept out of `body`: the release runner's compiler times out type-checking long inline modifier chains.
     private var tabs: some View {
-        let immersive = model.appearance == .immersive
-        return TabView(selection: $model.tab) {
+        TabView(selection: $model.tab) {
             stack { HomeView() }.tabItem { Label("首页", systemImage: "house") }.tag(0)
-            stack { DiscoverView() }.tabItem { Label(immersive ? "剧场" : "发现", systemImage: "safari") }.tag(1)
-            stack { LibraryView() }.tabItem { Label(immersive ? "追剧" : "片单", systemImage: "rectangle.stack") }.tag(2)
+            stack { DiscoverView() }.tabItem { Label("发现", systemImage: "safari") }.tag(1)
+            stack { LibraryView() }.tabItem { Label("片单", systemImage: "rectangle.stack") }.tag(2)
             stack { MyView() }.tabItem { Label("我的", systemImage: "person.crop.circle") }.tag(3)
         }
         .tint(model.appearance.accent)
