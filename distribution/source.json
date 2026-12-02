@@ -3,24 +3,24 @@
   "message": "项目维护者发布的未签名 IPA；需要自行签名安装。",
   "identifier": "ooiua.hongguo-ios.source",
   "sourceURL": "https://raw.githubusercontent.com/OOIUa/hongguo-ios/main/distribution/source.json",
-  "sourceicon": "https://raw.githubusercontent.com/OOIUa/hongguo-ios/v0.1.34/distribution/icon.png",
+  "sourceicon": "https://raw.githubusercontent.com/OOIUa/hongguo-ios/v0.1.35/distribution/icon.png",
   "apps": [
     {
       "name": "红果独立版",
       "type": "1",
       "bundleIdentifier": "com.ooiua.hongguo.ios",
-      "version": "0.1.34",
-      "build": 35,
+      "version": "0.1.35",
+      "build": 36,
       "minimumOSVersion": "17.0",
-      "versionDate": "2026-11-30T21:47:31Z",
-      "versionDescription": "新增手动切换播放清晰度与默认清晰度设置，支持自动 / 480p / 720p / 1080p 与缺档就近回退。\n新增 2.5×、3× 倍速、演员榜（剧星榜/星光榜）、剧集评分与剧评、选集正/倒序切换及横屏防误触锁定。\n重构「我的」与「软件设置」四分组原生界面（外观/播放/账号/存储），支持分类缓存统计与一键清理、默认弹幕开关。\n优化沉浸暗场首页点剧名进详情、详情页左右头图与热度/收藏/剧评数据卡、无缝自动连播，并修复弹幕拉取与高赞角标解析。\n未签名 IPA，需使用本人的证书签名后安装。",
+      "versionDate": "2026-12-02T06:56:15Z",
+      "versionDescription": "播放时优先获取单集片源，遇到空响应自动重试一次。部分分集仍可能起播失败。\n画中画开启自动连播时，临近片尾提前准备下一集，减少小窗在换集时退出的情况。\n修复开启下一集预加载后，自动换集可能一直显示加载中的问题。\n修复播放服务直接返回清晰度列表时无法识别片源，以及主线路和官网备用线路均不可用时只提示访客限制的问题。\n未签名 IPA，需使用本人的证书签名后安装。",
       "lock": "0",
-      "downloadURL": "https://github.com/OOIUa/hongguo-ios/releases/download/v0.1.34/Hongguo-iOS-0.1.34-unsigned.ipa",
+      "downloadURL": "https://github.com/OOIUa/hongguo-ios/releases/download/v0.1.35/Hongguo-iOS-0.1.35-unsigned.ipa",
       "isLanZouCloud": "0",
-      "iconURL": "https://raw.githubusercontent.com/OOIUa/hongguo-ios/v0.1.34/distribution/icon.png",
+      "iconURL": "https://raw.githubusercontent.com/OOIUa/hongguo-ios/v0.1.35/distribution/icon.png",
       "tintColor": "E8463F",
-      "size": "2618523",
-      "sha256": "f2bb8a1e30ab604987df7e653da0b36427e53364b14d234e91090336c22d8e1b"
+      "size": "2603426",
+      "sha256": "d7b04a4668b1e154bd4e80e0a1692e15aefd0a1ac3a5dd63c12c119b6197fe7a"
     }
   ]
 }
