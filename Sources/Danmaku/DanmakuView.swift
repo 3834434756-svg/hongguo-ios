@@ -6,6 +6,7 @@ final class DanmakuView: UIView {
     private struct Active {
         let rawText: String
         var text: NSAttributedString
+        var textImage: UIImage?
         let badge: String?
         var textWidth: CGFloat
         var width: CGFloat
@@ -39,6 +40,7 @@ final class DanmakuView: UIView {
     private var badgeImages: [String: UIImage] = [:]
     private var emojiImages: [String: UIImage] = [:]
     private var textOpacity: CGFloat { CGFloat(settings.opacity) / 100 }
+    private var textInset: CGFloat { ceil(font.pointSize / 3) }
     private var badgeGap: CGFloat { font.pointSize / 3 }
     private var minimumGap: CGFloat { DanmakuPrefs.gap(settings.density) }
     private var pitch: CGFloat { font.lineHeight * DanmakuPrefs.linePitch(settings.density) }
@@ -59,6 +61,10 @@ final class DanmakuView: UIView {
         isAccessibilityElement = false
         isHidden = true
         updateTextStyle()
+        registerForTraitChanges([UITraitDisplayScale.self]) { (view: DanmakuView, _: UITraitCollection) in
+            view.layoutTracks(at: view.positionMs(), restyle: true)
+            view.setNeedsDisplay()
+        }
     }
 
     @available(*, unavailable) required init?(coder: NSCoder) { fatalError("unsupported") }
@@ -172,7 +178,9 @@ final class DanmakuView: UIView {
         for var item in carried {
             if restyle {
                 item.text = styled(item.rawText)
-                item.textWidth = item.text.size().width
+                let size = item.text.size()
+                item.textWidth = size.width
+                item.textImage = rasterized(item.text, size: size)
                 item.width = totalWidth(textWidth: item.textWidth, badge: item.badge)
             }
             let left = x(item, now)
@@ -220,6 +228,23 @@ final class DanmakuView: UIView {
             }
         }
         return result
+    }
+
+    // Rasterize only admitted comments. Very long labels keep the direct drawing path
+    // so a single incoming string cannot allocate an unbounded bitmap.
+    private func rasterized(_ text: NSAttributedString, size: CGSize) -> UIImage? {
+        let inset = textInset
+        let canvas = CGSize(width: ceil(size.width) + 2 * inset, height: ceil(size.height) + 2 * inset)
+        let scale = max(1, traitCollection.displayScale)
+        let width = ceil(canvas.width * scale)
+        let height = ceil(canvas.height * scale)
+        guard width <= 4096, height <= 4096, width * height <= 512 * 1024 else { return nil }
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = scale
+        format.preferredRange = .standard
+        return UIGraphicsImageRenderer(size: canvas, format: format).image { _ in
+            text.draw(at: CGPoint(x: inset, y: inset))
+        }
     }
 
     private func styledTextRun(_ run: String, strokeAttrs: [NSAttributedString.Key: Any]?) -> NSAttributedString {
@@ -284,7 +309,8 @@ final class DanmakuView: UIView {
 
     private func emit(_ comment: Danmaku, at now: Int64) {
         let text = styled(comment.text)
-        let textWidth = text.size().width
+        let size = text.size()
+        let textWidth = size.width
         let badge = DanmakuBadge.label(comment.diggCount)
         let width = totalWidth(textWidth: textWidth, badge: badge)
         let left = DanmakuLayout.left(width: bounds.width, positionMs: now, anchorMs: comment.offsetMs, crossingMs: crossMs)
@@ -296,7 +322,8 @@ final class DanmakuView: UIView {
                 return otherLeft < left + width + minimumGap && left < otherLeft + item.width + minimumGap
             }
             guard !collides else { continue }
-            active.append(Active(rawText: comment.text, text: text, badge: badge, textWidth: textWidth,
+            active.append(Active(rawText: comment.text, text: text, textImage: rasterized(text, size: size),
+                                 badge: badge, textWidth: textWidth,
                                  width: width, track: track, anchorMs: comment.offsetMs))
             nextTrack = (track + 1) % tracks
             return
@@ -311,7 +338,11 @@ final class DanmakuView: UIView {
             // NSAttributedString.draw(at:) takes the top left of its line, including the first row at y = 0.
             let top = CGFloat(item.track) * pitch
             let origin = CGPoint(x: left, y: top)
-            item.text.draw(at: origin)
+            if let image = item.textImage {
+                image.draw(at: CGPoint(x: left - textInset, y: top - textInset))
+            } else {
+                item.text.draw(at: origin)
+            }
             if let badge = item.badge {
                 let image = badgeImage(badge)
                 let badgeOrigin = CGPoint(x: left + item.textWidth + badgeGap, y: top + (font.lineHeight - image.size.height) / 2)
