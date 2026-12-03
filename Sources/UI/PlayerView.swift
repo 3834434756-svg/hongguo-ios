@@ -28,8 +28,7 @@ struct PlayerScreen: View {
     @State private var slideTarget: Int?
     /// 清屏: only the picture remains until a tap or an inward pinch brings the controls back.
     @State private var cleanScreen = false
-    /// Landscape is full-screen viewing, whether 全屏观看 turned the screen or the user did: episodes change from the
-    /// controls, the episode sheet or autoplay rather than by swiping.
+    /// Landscape switches episodes in place, without the portrait paging animation.
     @State private var landscape = false
     @State private var touchLocked = false
     @State private var loadingAllowedFor: PlayerLoadingPhase?
@@ -75,12 +74,13 @@ struct PlayerScreen: View {
                                      dragChanged: dragChanged, dragEnded: dragEnded, dragCancelled: dragCancelled,
                                      seekBegan: { seekDragAbandoned = false; seekDragChanged(0) },
                                      seekChanged: seekDragChanged, seekEnded: seekDragEnded, seekCancelled: seekDragCancelled,
+                                     landscapeEpisodeEnded: landscapeEpisodeEnded,
                                      landscapeVerticalBegan: landscapeVerticalBegan,
                                      landscapeVerticalChanged: landscapeVerticalChanged,
                                      landscapeVerticalEnded: landscapeVerticalEnded,
                                      landscapeVerticalCancelled: landscapeVerticalCancelled,
                                      pinched: { if !landscape { cleanScreen = $0 } })
-                        .accessibilityElement().accessibilityLabel("视频画面").accessibilityHint((session.isPlaying ? "轻点暂停" : "轻点继续播放") + "，长按后左右拖动调整进度" + (landscape ? "" : "，上下拖动切换剧集")).accessibilityAddTraits(.isButton)
+                        .accessibilityElement().accessibilityLabel("视频画面").accessibilityHint(videoGestureHint).accessibilityAddTraits(.isButton)
                         .accessibilityAction { session.toggle() }
                         .accessibilityAction(named: cleanScreen ? "退出清屏" : "清屏播放") { cleanScreen.toggle() }
                         .accessibilityAction(named: "下一集") { session.next() }
@@ -207,14 +207,13 @@ struct PlayerScreen: View {
             }
     }
 
-    /// A tap shows or hides the controls and a double tap anywhere pauses or resumes; a pause brings the controls back by
-    /// itself. There are no side double-tap skips: the progress moves only by holding and then dragging (Android issue #3).
+    /// A tap toggles controls and a double tap anywhere pauses or resumes.
     private func videoTapped(at fraction: CGFloat) { cleanScreen.toggle() }
 
     private func videoDoubleTapped(at fraction: CGFloat) { if session.player != nil { session.toggle() } }
 
     // Hold until 2×, then drag sideways to move the progress: the 2× ends, the time shows in the middle and the jump
-    // happens on release. A drag without the hold never seeks. It shares the slider's preview, so the bar follows.
+    // happens on release. Direct landscape seeks share the same preview and commit on release.
     private func seekDragChanged(_ fraction: CGFloat) {
         guard !seekDragAbandoned else { return }
         if seekDragStart == nil {
@@ -241,6 +240,15 @@ struct PlayerScreen: View {
         session.endDragSeek(from: start, commit: false)
     }
 
+    private func landscapeEpisodeEnded(_ translation: CGFloat, _ velocity: CGFloat) {
+        guard landscape, !touchLocked, !surface.pipActive, !session.scrubbing else { return }
+        switch PlayerGestureRules.episodeDirection(translation: translation, velocity: velocity, height: pageHeight) {
+        case 1: session.next()
+        case -1: session.previous()
+        default: break
+        }
+    }
+
     private func landscapeVerticalBegan(_ kind: LandscapeGestureKind) {
         guard landscape, !touchLocked, !surface.pipActive, seekDragStart == nil, !session.holding else { return }
         gestureHudHideTask?.cancel()
@@ -252,7 +260,7 @@ struct PlayerScreen: View {
         case .volume:
             volumeController.beginGesture()
             start = volumeController.currentLevel()
-        case .horizontalSeek:
+        case .horizontalSeek, .switchEpisode:
             return
         }
         verticalGestureStart = start
@@ -275,7 +283,7 @@ struct PlayerScreen: View {
             applied = SystemBrightnessController.setLevel(next)
         case .volume:
             applied = volumeController.setLevel(next)
-        case .horizontalSeek:
+        case .horizontalSeek, .switchEpisode:
             return
         }
         gestureHudKind = kind
@@ -326,6 +334,11 @@ struct PlayerScreen: View {
         // Playing an episode from the detail page replaces this player, so nothing resumes behind the new one.
         if resumeAfterDetail, !session.isPlaying, session.app.playback?.id == requestID { session.toggle() }
         resumeAfterDetail = false
+    }
+
+    private var videoGestureHint: String {
+        let action = session.isPlaying ? "暂停" : "继续播放"
+        return "双击" + action + "，可通过辅助功能操作切换上一集或下一集"
     }
 
     private var autoHideKey: String { "\(landscape)-\(cleanScreen)-\(session.isPlaying)-\(session.scrubbing)-\(verticalGestureActive)-\(episodesVisible || speedsVisible || danmakuVisible || detailVisible)-\(touchLocked)-\(voiceOver || switchControl)" }
@@ -410,8 +423,7 @@ struct PlayerScreen: View {
     private func dragEnded(_ translation: CGFloat, _ velocity: CGFloat) {
         guard dragging else { return }
         dragging = false
-        let projected = translation + velocity * 0.18
-        let direction = projected <= -pageHeight * 0.3 ? 1 : (projected >= pageHeight * 0.3 ? -1 : 0)
+        let direction = PlayerGestureRules.episodeDirection(translation: translation, velocity: velocity, height: pageHeight)
         let target = session.index + direction
         if direction != 0, session.detail.episodes.indices.contains(target) { commitSlide(to: target); return }
         withAnimation(.spring(response: 0.3, dampingFraction: 0.9)) { dragOffset = 0 }
@@ -595,6 +607,7 @@ private struct VideoGestureView: UIViewRepresentable {
     let seekChanged: (CGFloat) -> Void
     let seekEnded: (CGFloat) -> Void
     let seekCancelled: () -> Void
+    let landscapeEpisodeEnded: (CGFloat, CGFloat) -> Void
     /// Landscape vertical swipe for brightness or volume.
     let landscapeVerticalBegan: (LandscapeGestureKind) -> Void
     let landscapeVerticalChanged: (LandscapeGestureKind, CGFloat) -> Void
@@ -609,7 +622,7 @@ private struct VideoGestureView: UIViewRepresentable {
         // A single tap waits for the double tap to fail (about a quarter second), so a double tap does not also toggle the controls.
         let doubleTap = UITapGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.doubleTapped(_:))); doubleTap.numberOfTapsRequired = 2; doubleTap.require(toFail: hold)
         let tap = UITapGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.tapped(_:))); tap.require(toFail: hold); tap.require(toFail: doubleTap)
-        // Portrait vertical pan drives episode paging; landscape pan drives configurable brightness, volume and direct seek.
+        // Portrait vertical pan drives episode paging; landscape pan follows the configured action.
         // Hold and pan are mutually exclusive via delegate checks so 2× acceleration and drag gestures never overlap.
         let pan = UIPanGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.panned(_:))); pan.maximumNumberOfTouches = 1; pan.delegate = context.coordinator
         let pinch = UIPinchGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.pinchChanged(_:)))
@@ -694,6 +707,15 @@ private struct VideoGestureView: UIViewRepresentable {
                         activeLandscapeKind = nil
                     case .cancelled, .failed:
                         parent.seekCancelled()
+                        activeLandscapeKind = nil
+                    default: break
+                    }
+                case .switchEpisode:
+                    switch gesture.state {
+                    case .ended:
+                        activeLandscapeKind = nil
+                        parent.landscapeEpisodeEnded(gesture.translation(in: view).y, gesture.velocity(in: view).y)
+                    case .cancelled, .failed:
                         activeLandscapeKind = nil
                     default: break
                     }

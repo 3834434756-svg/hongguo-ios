@@ -124,7 +124,7 @@ struct PlayerGestureHud: View {
         switch kind {
         case .brightness: return "亮度"
         case .volume: return "音量"
-        case .horizontalSeek: return ""
+        case .horizontalSeek, .switchEpisode: return ""
         }
     }
 
@@ -137,7 +137,7 @@ struct PlayerGestureHud: View {
             if percent < 34 { return "speaker.wave.1.fill" }
             if percent < 67 { return "speaker.wave.2.fill" }
             return "speaker.wave.3.fill"
-        case .horizontalSeek:
+        case .horizontalSeek, .switchEpisode:
             return "forward.fill"
         }
     }

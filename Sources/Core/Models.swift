@@ -139,6 +139,7 @@ enum PlaybackQuality {
 enum LandscapeVerticalGesture: String, CaseIterable, Identifiable, Codable, Sendable {
     case brightness
     case volume
+    case switchEpisode
     case none
 
     var id: String { rawValue }
@@ -147,6 +148,7 @@ enum LandscapeVerticalGesture: String, CaseIterable, Identifiable, Codable, Send
         switch self {
         case .brightness: return "调节亮度"
         case .volume: return "调节音量"
+        case .switchEpisode: return "切换剧集"
         case .none: return "关闭"
         }
     }
@@ -208,11 +210,20 @@ struct PlayerGestureSettings: Equatable, Sendable {
 enum LandscapeGestureKind: Equatable, Sendable {
     case brightness
     case volume
+    case switchEpisode
     case horizontalSeek
 }
 
 /// Pure gesture arbitration and scaling math shared between UIKit gesture handling and offline tests.
 enum PlayerGestureRules {
+    static func episodeDirection(translation: Double, velocity: Double, height: Double) -> Int {
+        guard height > 0 else { return 0 }
+        let projected = translation + velocity * 0.18
+        if projected <= -height * 0.3 { return 1 }
+        if projected >= height * 0.3 { return -1 }
+        return 0
+    }
+
     static func mayStartLandscapeDrag(
         downX: Double,
         downY: Double,
@@ -241,6 +252,7 @@ enum PlayerGestureRules {
             switch action {
             case .brightness: return .brightness
             case .volume: return .volume
+            case .switchEpisode: return .switchEpisode
             case .none: return nil
             }
         } else {

@@ -479,7 +479,7 @@ struct PlaybackSettingsView: View {
             } header: {
                 Text("横屏手势设置")
             } footer: {
-                Text("仅横屏全屏播放时生效，竖屏仍保持上下滑切集。长按画面仍可临时加速，长按后左右拖动可随时调节进度。")
+                Text("左右两侧可分别设置。选择「切换剧集」后，在该侧上滑播放下一集，下滑播放上一集。竖屏始终支持上下滑切集。长按可临时加速，长按后左右拖动可调节进度。")
             }
         }
         .scrollContentBackground(.hidden)

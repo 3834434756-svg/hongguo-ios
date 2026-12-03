@@ -252,6 +252,30 @@ enum RelatedWorks { static func nextSeason(_ works: [RelatedWork]) -> RelatedWor
         precondition(PlayerGestureRules.resolveLandscapeGestureKind(downX: 200, width: 1000, dx: 4, dy: -50, settings: leftDisabled) == nil)
         precondition(PlayerGestureRules.resolveLandscapeGestureKind(downX: 800, width: 1000, dx: 4, dy: -50, settings: leftDisabled) == .volume)
 
+        let switchLeft = PlayerGestureSettings(leftVertical: .switchEpisode, rightVertical: .volume, horizontal: .seek)
+        let switchRight = PlayerGestureSettings(leftVertical: .none, rightVertical: .switchEpisode, horizontal: .none)
+        for settings in [switchLeft, switchRight] {
+            settings.store(in: defaults)
+            precondition(PlayerGestureSettings.load(from: defaults) == settings)
+            precondition(settings.hasAnyEnabled)
+        }
+        precondition(PlayerGestureRules.resolveLandscapeGestureKind(downX: 200, width: 1000, dx: 5, dy: -50, settings: switchLeft) == .switchEpisode)
+        precondition(PlayerGestureRules.resolveLandscapeGestureKind(downX: 800, width: 1000, dx: 5, dy: -50, settings: switchLeft) == .volume)
+        precondition(PlayerGestureRules.resolveLandscapeGestureKind(downX: 200, width: 1000, dx: 80, dy: -15, settings: switchLeft) == .horizontalSeek)
+        precondition(PlayerGestureRules.resolveLandscapeGestureKind(downX: 200, width: 1000, dx: 5, dy: 50, settings: switchRight) == nil)
+        precondition(PlayerGestureRules.resolveLandscapeGestureKind(downX: 800, width: 1000, dx: 5, dy: 50, settings: switchRight) == .switchEpisode)
+        precondition(PlayerGestureRules.resolveLandscapeGestureKind(downX: 800, width: 1000, dx: -80, dy: 15, settings: switchRight) == nil)
+
+        // At 400 points tall, the projected drag must reach 120 points in either direction.
+        precondition(PlayerGestureRules.episodeDirection(translation: -120, velocity: 0, height: 400) == 1)
+        precondition(PlayerGestureRules.episodeDirection(translation: 120, velocity: 0, height: 400) == -1)
+        precondition(PlayerGestureRules.episodeDirection(translation: -119, velocity: 0, height: 400) == 0)
+        precondition(PlayerGestureRules.episodeDirection(translation: 119, velocity: 0, height: 400) == 0)
+        precondition(PlayerGestureRules.episodeDirection(translation: -120, velocity: 0, height: 800) == 0)
+        precondition(PlayerGestureRules.episodeDirection(translation: -30, velocity: -500, height: 400) == 1)
+        precondition(PlayerGestureRules.episodeDirection(translation: 30, velocity: 500, height: 400) == -1)
+        precondition(PlayerGestureRules.episodeDirection(translation: 150, velocity: -500, height: 400) == 0)
+
         precondition(abs(PlayerGestureRules.adjustedVerticalLevel(startLevel: 0.5, totalDy: -65, containerHeight: 400, maxSpan: 360) - 0.75) < 0.001)
         precondition(abs(PlayerGestureRules.adjustedVerticalLevel(startLevel: 0.5, totalDy: 65, containerHeight: 400, maxSpan: 360) - 0.25) < 0.001)
         precondition(PlayerGestureRules.adjustedVerticalLevel(startLevel: 0.8, totalDy: -500, containerHeight: 400, maxSpan: 360) == 1)
