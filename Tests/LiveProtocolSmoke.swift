@@ -8,6 +8,15 @@ import Foundation
   do {
    let first=try await api.home(feed:"latest",offset:0), next=try await api.home(feed:"latest",offset:first.nextOffset)
    print("latest_pages",first.dramas.count,next.dramas.count,"overlap",Set(first.dramas.map(\.id)).intersection(next.dramas.map(\.id)).count,"cursor_advances",next.nextOffset>first.nextOffset)
+   if let drama = first.dramas.first {
+    do {
+     let detail = try await api.detail(drama: drama)
+     let episodes = detail.episodes
+     let ordered = episodes.enumerated().allSatisfy { $0.element.index == $0.offset + 1 }
+     print("detail_total", detail.drama.episodeCount, "episodes", episodes.count,
+           "unique_ids", Set(episodes.map(\.id)).count, "continuous", ordered, "has_summary", !detail.drama.summary.isEmpty)
+    } catch { print("detail_error", error.localizedDescription) }
+   }
   }catch{print("latest_error",error.localizedDescription)}
   for genre in ["comic_series","ai_series"] {
    do { let page=try await api.browse(genre:genre,filters:[:],offset:0); print(genre,"count",page.dramas.count,"cursor_advanced",page.nextOffset>0) }

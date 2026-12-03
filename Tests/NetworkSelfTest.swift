@@ -43,6 +43,7 @@ import JavaScriptCore
         try checkPlaybackRegistration()
         let root = URL(fileURLWithPath: CommandLine.arguments[1], isDirectory: true)
         let resources = root.appendingPathComponent("Sources/Networking")
+        try await checkCatalogue(resources: resources)
         let fixtures = try JSONSerialization.jsonObject(with: Data(contentsOf: root.appendingPathComponent("Tests/Fixtures/SigningOracle.json"))) as! [[String: Any]]
         for fixture in fixtures {
             let timestamp = (fixture["timestamp"] as! NSNumber).int64Value
@@ -773,4 +774,61 @@ import JavaScriptCore
         try await playbackRecoveryChecks(resources: resources)
         print("PASS: 4 original Node signing vectors; exact 20/30-digit IDs; numeric-token parsing; binary/gzip body digest; URL spaces; cancelled query rejects before HTTP.")
     }
+}
+
+// Intercept every request so a retired website fallback also fails this offline check.
+private final class CatalogueFixture: URLProtocol, @unchecked Sendable {
+    private static let lock = NSLock()
+    private static var paths: [String] = []
+    static var requests: [String] { lock.withLock { paths } }
+
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+    override func stopLoading() {}
+    override func startLoading() {
+        let url = request.url!
+        let number = Self.lock.withLock { Self.paths.append(url.path); return Self.paths.count }
+        let body: String
+        switch number {
+        case 1: body = #"{"code":0,"data":{}}"#
+        case 2:
+            body = #"{"code":0,"data":{"123":{"video_data":{"series_title":"测试剧","series_intro":"简介","episode_cnt":2,"video_list":[{"vid":18446744073709551615,"vid_index":2},{"vid":"1234","vid_index":1}]}}}}"#
+        case 3: body = #"{"code":110001}"#
+        case 4: body = #"{"code":0,"search_tabs":[{"data":[],"has_more":false}]}"#
+        case 5...7: body = #"{"code":0,"data":{}}"#
+        default: fatalError("Unexpected catalogue request")
+        }
+        let response = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: Data(body.utf8))
+        client?.urlProtocolDidFinishLoading(self)
+    }
+}
+
+private func checkCatalogue(resources: URL) async throws {
+    let configuration = URLSessionConfiguration.ephemeral
+    configuration.protocolClasses = [CatalogueFixture.self]
+    let api = DramaAPI(resourceDirectory: resources, configuration: configuration)
+    func drama(_ id: String) -> Drama { Drama(id: id, title: "", coverURL: "", summary: "", episodeCount: 0) }
+    let result = try await api.detail(drama: drama("123"))
+    precondition(result.drama.title == "测试剧" && result.drama.summary == "简介" && result.drama.episodeCount == 2)
+    precondition(result.episodes.map(\.id) == ["1234", "18446744073709551615"])
+    _ = try await api.detail(drama: drama("123")) // Successful response is cached.
+    do {
+        _ = try await api.detail(drama: drama("456"))
+        fatalError("Expected a service refusal")
+    } catch let error as HGError {
+        precondition(error.localizedDescription.contains("限制访问"))
+    }
+    let empty = try await api.search(query: "无匹配", offset: 0)
+    precondition(empty.dramas.isEmpty && !empty.hasMore)
+    do {
+        _ = try await api.detail(drama: drama("789"))
+        fatalError("An empty catalogue must not become a successful detail")
+    } catch let error as HGError {
+        precondition(error.localizedDescription.contains("分集列表"))
+    }
+    let detail = "/novel/player/multi_video_detail/v1"
+    precondition(CatalogueFixture.requests == [detail, detail, detail, "/reading/bookapi/search/tab/v", detail, detail, detail])
+    print("PASS catalogue detail route, empty-data retry, ordered IDs, cache, refusal and empty search")
 }
