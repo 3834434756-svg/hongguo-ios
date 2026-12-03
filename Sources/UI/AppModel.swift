@@ -94,6 +94,8 @@ final class AppModel: ObservableObject {
     }
     /// 弹幕参数快照；每一项落盘一次，键名与 Android 端保持同一语义（coverage 用千分数）。
     @Published var danmaku: DanmakuSettings { didSet { danmaku.store(in: .standard) } }
+    /// 横屏播放手势偏好；竖屏保持原有上下滑切集与长按后拖动调进度。
+    @Published var playerGestures: PlayerGestureSettings { didSet { playerGestures.store(in: .standard) } }
     let tabSelection = TabSelection()
     @Published var systemDark = UITraitCollection.current.userInterfaceStyle == .dark
     @Published var playback: PlaybackRequest?
@@ -143,6 +145,7 @@ final class AppModel: ObservableObject {
         speed = PlaybackSpeed.normalize(saved)
         playbackQuality = PlaybackQuality.normalize(defaults.string(forKey: "playbackQuality"))
         danmaku = DanmakuSettings.load(from: defaults)
+        playerGestures = PlayerGestureSettings.load(from: defaults)
     }
 
     /// Stores every danmaku preference at once; values are clamped before they reach disk.
@@ -152,6 +155,57 @@ final class AppModel: ObservableObject {
         let account = AccountService.shared
         return library.visibleHistory(owner: account.historyOwner, cloud: account.history).first { $0.id == id }
             ?? library.favorites.first { $0.id == id }
+    }
+
+    /// Unified favorite state: guest uses device storage; signed-in merges cloud and pre-login device favorites.
+    func isFavorite(_ drama: Drama) -> Bool {
+        let account = AccountService.shared
+        return library.isFavorite(drama) || (account.historyOwner != nil && account.isFavorite(drama))
+    }
+
+    func isFavoriteBusy(_ drama: Drama) -> Bool {
+        AccountService.shared.favoriteBusyIDs.contains(drama.id)
+    }
+
+    func isFavoritePending(_ drama: Drama) -> Bool {
+        AccountService.shared.pendingFavorites.contains(drama.id)
+    }
+
+    var visibleFavorites: [LibraryEntry] {
+        let account = AccountService.shared
+        guard let owner = account.historyOwner else { return library.favorites }
+        let history = library.visibleHistory(owner: owner, cloud: account.history)
+        return library.visibleFavorites(cloud: account.favorites, progress: history)
+    }
+
+    /// Toggles the single unified favorite: signed-in writes go to cloud; removing clears both cloud and local.
+    func toggleFavorite(_ drama: Drama) {
+        let account = AccountService.shared
+        if account.pendingFavorites.contains(drama.id) {
+            Task { await account.refresh() }
+            return
+        }
+        if isFavorite(drama) {
+            removeFavorite(drama)
+        } else if account.authenticated {
+            Task { await account.setFavorite(drama, add: true) }
+        } else {
+            library.toggleFavorite(drama)
+        }
+    }
+
+    func removeFavorite(_ drama: Drama) {
+        let account = AccountService.shared
+        let onDevice = library.isFavorite(drama)
+        let inAccount = account.historyOwner != nil && (account.isFavorite(drama) || account.pendingFavorites.contains(drama.id))
+        if onDevice { library.removeFavorite(id: drama.id) }
+        if inAccount {
+            if account.authenticated {
+                Task { await account.setFavorite(drama, add: false) }
+            } else if !onDevice {
+                openError = "当前未连接红果账号，请重新验证后再取消该收藏。"
+            }
+        }
     }
 
     func play(_ detail: DramaDetail, index: Int? = nil, resume: LibraryEntry? = nil, recordsLocalHistory: Bool? = nil) {

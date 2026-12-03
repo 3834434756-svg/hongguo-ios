@@ -58,10 +58,10 @@ struct MyView: View {
             : (account.hasCredentials && !account.nickname.isEmpty ? account.nickname : "登录红果账号")
         let subtitle: String = {
             if signedIn {
-                return account.progressUploadsEnabled ? "账号已连接 · 进度同步已开" : "账号已连接 · 云片单已同步"
+                return account.progressUploadsEnabled ? "账号已连接 · 进度同步已开" : "账号已连接 · 收藏与历史已同步"
             }
             if account.hasCredentials { return account.state }
-            return "登录后查看收藏、历史与预约"
+            return "登录后同步收藏、历史与预约"
         }()
 
         return VStack(spacing: 0) {
@@ -142,11 +142,11 @@ struct MyView: View {
 
             VStack(spacing: 12) {
                 statTile(
-                    title: "本机收藏",
-                    count: library.favorites.count,
+                    title: "我的收藏",
+                    count: model.visibleFavorites.count,
                     symbol: "star.fill",
                     tint: model.appearance.accent,
-                    destination: LocalFavoritesView()
+                    destination: FavoritesView()
                 )
                 statTile(
                     title: "观看历史",
@@ -405,7 +405,7 @@ private struct ContinueWatchingSurface: View {
             }
 
             VStack(alignment: .leading, spacing: 4) {
-                Text("继续追剧")
+                Text("继续观看")
                     .font(.caption2.weight(.semibold))
                     .foregroundStyle(Color(hex: 0xFFCEB6))
                 Text(entry?.drama.title ?? "还没有观看记录")
@@ -595,7 +595,7 @@ struct AboutView: View {
             } header: {
                 Text("开源与许可")
             } footer: {
-                Text("本项目基于红果独立版 Android 移植，分发版本须保留开源许可与对应源码。仅支持前台观看，缓存可能被清理，不提供永久离线下载，本机收藏和历史在卸载后移除。")
+                Text("本项目基于红果独立版 Android 移植，分发版本须保留开源许可与对应源码。仅支持前台观看，缓存可能被清理，不提供永久离线下载，未登录时的本地记录在卸载后移除。")
             }
         }
         .scrollContentBackground(.hidden)

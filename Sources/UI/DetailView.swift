@@ -177,7 +177,7 @@ struct DetailView: View {
                 .allowsHitTesting(false)
             }
             .clipShape(RoundedRectangle(cornerRadius: 22, style: .continuous))
-            favoritePair
+            favoriteButton
             let summary = current.summary
             if !summary.isEmpty {
                 VStack(alignment: .leading, spacing: 12) { SectionHeading(title: "故事简介"); Text(summary).font(.subheadline).foregroundStyle(model.appearance.muted).lineSpacing(5).lineLimit(showFullSummary ? nil : 4); if summary.count > 90 { Button(showFullSummary ? "收起" : "展开全部") { showFullSummary.toggle() }.font(.caption.weight(.semibold)).foregroundStyle(model.appearance.accent) } }
@@ -228,37 +228,41 @@ struct DetailView: View {
         }
     }
 
-    /// The two favorites side by side, so where each one is kept is visible: this device or the Hongguo account.
-    private var favoritePair: some View {
-        HStack(spacing: 10) {
-            Button { library.toggleFavorite(detail?.drama ?? drama) } label: {
-                favoriteChip(symbol: "iphone", title: library.isFavorite(drama) ? "本机已收藏" : "本机收藏", caption: "仅存这台设备", selected: library.isFavorite(drama))
-            }.buttonStyle(.plain)
-            if account.authenticated {
-                Button { Task { if account.pendingFavorites.contains(drama.id) { await account.refresh() } else { await account.toggleFavorite(detail?.drama ?? drama) } } } label: {
-                    favoriteChip(symbol: account.isFavorite(drama) ? "checkmark.icloud" : "icloud", title: account.pendingFavorites.contains(drama.id) ? "核对账号收藏" : account.isFavorite(drama) ? "账号已收藏" : "账号收藏",
-                                 caption: "同步红果账号", selected: account.isFavorite(drama))
-                }.buttonStyle(.plain).disabled(account.busy)
-            } else {
-                NavigationLink { AccountView() } label: { favoriteChip(symbol: "icloud", title: "账号收藏", caption: "登录后同步", selected: false) }.buttonStyle(.plain)
+    /// Single unified favorite button; routes to cloud when signed in and clears both local and cloud on removal.
+    private var favoriteButton: some View {
+        let target = detail?.drama ?? drama
+        let favorite = model.isFavorite(target)
+        let busy = model.isFavoriteBusy(target)
+        let pending = model.isFavoritePending(target)
+        let title = pending ? "核对收藏状态" : (favorite ? "已收藏" : "收藏")
+        return Button {
+            model.toggleFavorite(target)
+        } label: {
+            HStack(spacing: 8) {
+                if busy {
+                    ProgressView()
+                        .tint(favorite ? model.appearance.accent : model.appearance.ink)
+                } else {
+                    Image(systemName: favorite ? "star.fill" : "star")
+                        .font(.body.weight(.semibold))
+                        .foregroundStyle(favorite ? model.appearance.accent : model.appearance.ink)
+                }
+                Text(title)
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(favorite ? model.appearance.accent : model.appearance.ink)
             }
+            .frame(maxWidth: .infinity, minHeight: 48)
+            .background(favorite ? model.appearance.soft : model.appearance.surface, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    .stroke(favorite ? model.appearance.accent.opacity(0.45) : Color.clear, lineWidth: 1)
+            )
+            .contentShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
         }
-    }
-
-    private func favoriteChip(symbol: String, title: String, caption: String, selected: Bool) -> some View {
-        HStack(spacing: 8) {
-            Image(systemName: symbol).font(.body).foregroundStyle(selected ? model.appearance.accent : model.appearance.muted).frame(width: 24)
-            VStack(alignment: .leading, spacing: 2) {
-                Text(title).font(.subheadline.weight(.semibold)).foregroundStyle(selected ? model.appearance.accent : model.appearance.ink).lineLimit(1).minimumScaleFactor(0.85)
-                Text(caption).font(.caption2).foregroundStyle(model.appearance.muted).lineLimit(1)
-            }
-            Spacer(minLength: 0)
-        }
-        .padding(.horizontal, 10).frame(maxWidth: .infinity, minHeight: 56)
-        .background(model.appearance.surface, in: RoundedRectangle(cornerRadius: 12))
-        .overlay(RoundedRectangle(cornerRadius: 12).stroke(model.appearance.accent, lineWidth: selected ? 1 : 0))
-        .contentShape(RoundedRectangle(cornerRadius: 12))
-        .accessibilityElement(children: .ignore).accessibilityLabel(title).accessibilityHint(caption).accessibilityAddTraits(.isButton)
+        .buttonStyle(.plain)
+        .disabled(busy)
+        .accessibilityLabel(pending ? "核对收藏状态" : (favorite ? "取消收藏" : "收藏"))
+        .accessibilityIdentifier("detail.favorite")
     }
 
     /// Other seasons and same-IP works. An on-line work opens; an upcoming one can be reserved.

@@ -1,11 +1,74 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Offline regression checks for parsing, timed display, visual settings and buffering.
 import Foundation
+import zlib
+
+private func makeTestZip(_ entries: [(String, Data, Bool)]) -> Data {
+    var local = Data()
+    var central = Data()
+    func append16(_ data: inout Data, _ value: UInt16) {
+        var v = value.littleEndian
+        data.append(Data(bytes: &v, count: 2))
+    }
+    func append32(_ data: inout Data, _ value: UInt32) {
+        var v = value.littleEndian
+        data.append(Data(bytes: &v, count: 4))
+    }
+    func deflateRaw(_ input: Data) -> Data {
+        var stream = z_stream()
+        precondition(deflateInit2_(&stream, Z_DEFAULT_COMPRESSION, Z_DEFLATED, -MAX_WBITS, 8, Z_DEFAULT_STRATEGY,
+                                   ZLIB_VERSION, Int32(MemoryLayout<z_stream>.size)) == Z_OK)
+        defer { deflateEnd(&stream) }
+        var out = Data(count: max(64, input.count + 64))
+        let status: Int32 = input.withUnsafeBytes { inBuf in
+            out.withUnsafeMutableBytes { outBuf in
+                stream.next_in = UnsafeMutablePointer(mutating: inBuf.baseAddress!.assumingMemoryBound(to: Bytef.self))
+                stream.avail_in = uInt(input.count)
+                stream.next_out = outBuf.baseAddress!.assumingMemoryBound(to: Bytef.self)
+                stream.avail_out = uInt(outBuf.count)
+                return zlib.deflate(&stream, Z_FINISH)
+            }
+        }
+        precondition(status == Z_STREAM_END)
+        out.count = Int(stream.total_out)
+        return out
+    }
+    for (name, content, compress) in entries {
+        let nameData = Data(name.utf8)
+        let crc: UInt32 = content.withUnsafeBytes { raw in
+            guard let base = raw.bindMemory(to: Bytef.self).baseAddress, !content.isEmpty else { return 0 }
+            return UInt32(zlib.crc32(0, base, uInt(content.count)))
+        }
+        let payload = compress ? deflateRaw(content) : content
+        let method: UInt16 = compress ? 8 : 0
+        let offset = UInt32(local.count)
+        append32(&local, 0x04034B50); append16(&local, 20); append16(&local, 0); append16(&local, method)
+        append16(&local, 0); append16(&local, 0); append32(&local, crc)
+        append32(&local, UInt32(payload.count)); append32(&local, UInt32(content.count))
+        append16(&local, UInt16(nameData.count)); append16(&local, 0)
+        local.append(nameData); local.append(payload)
+
+        append32(&central, 0x02014B50); append16(&central, 20); append16(&central, 20); append16(&central, 0)
+        append16(&central, method); append16(&central, 0); append16(&central, 0); append32(&central, crc)
+        append32(&central, UInt32(payload.count)); append32(&central, UInt32(content.count))
+        append16(&central, UInt16(nameData.count)); append16(&central, 0); append16(&central, 0)
+        append16(&central, 0); append16(&central, 0); append32(&central, 0); append32(&central, offset)
+        central.append(nameData)
+    }
+    let cdOffset = UInt32(local.count)
+    var archive = local
+    archive.append(central)
+    append32(&archive, 0x06054B50); append16(&archive, 0); append16(&archive, 0)
+    append16(&archive, UInt16(entries.count)); append16(&archive, UInt16(entries.count))
+    append32(&archive, UInt32(central.count)); append32(&archive, cdOffset); append16(&archive, 0)
+    return archive
+}
 
 func checkDanmakuLogic(signer: ProtocolSigner) async throws {
     // Emoji expansion: known codes, unknown codes kept, stickers dropped, plain text untouched.
     precondition(DanmakuEmoji.display("哈哈[大笑]") == "哈哈😄")
     precondition(DanmakuEmoji.display("[doge][666]") == "🐶🙌")
+    precondition(DanmakuEmoji.display("[吐][赶稿中][码住][求关注]") == "🤮✍️📌🙏")
     precondition(DanmakuEmoji.display("[没见过的]") == "[没见过的]", "Unknown codes stay literal")
     precondition(DanmakuEmoji.display("前面\u{FFFC}贴纸") == "前面贴纸", "U+FFFC placeholders are dropped")
     precondition(DanmakuEmoji.display("普通文本不改") == "普通文本不改")
@@ -18,6 +81,70 @@ func checkDanmakuLogic(signer: ProtocolSigner) async throws {
     let composite = DanmakuEmoji.display("[爱心]")
     let ranges = DanmakuEmoji.emojiRanges(in: composite)
     precondition(ranges.count == 1, "❤️ plus VS16 is one cluster")
+
+    // Tokenization & official CDN pack extraction + disk cache reuse + alias resolution.
+    let pngHeader = Data([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D])
+    let samplePlist = Data("""
+    <?xml version="1.0" encoding="UTF-8"?>
+    <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+    <plist version="1.0"><array><dict><key>cover_pic</key><string>cover</string><key>emoticons</key><array>
+      <dict><key>desc</key><string>微笑</string><key>image</key><string>weixiao</string></dict>
+      <dict><key>desc</key><string>爱慕</string><key>image</key><string>aimu</string></dict>
+      <dict><key>desc</key><string>看</string><key>image</key><string>kan</string></dict>
+      <dict><key>desc</key><string>玫瑰</string><key>image</key><string>meigui</string></dict>
+      <dict><key>desc</key><string>bad</string><key>image</key><string>../escape</string></dict>
+    </array></dict></array></plist>
+    """.utf8)
+    let zipData = makeTestZip([
+        ("emoticon.plist", samplePlist, true),
+        ("__MACOSX/._emoticon.plist", Data([0x01, 0x02]), false),
+        ("Emoticons.bundle/weixiao@2x.png", pngHeader, false),
+        ("Emoticons.bundle/aimu@2x.png", pngHeader, true),
+        ("Emoticons.bundle/kan@2x.png", pngHeader, true),
+        ("Emoticons.bundle/meigui@2x.png", pngHeader, false),
+    ])
+    let tempCache = FileManager.default.temporaryDirectory.appendingPathComponent("DanmakuEmojiPackTest-\(UUID().uuidString)", isDirectory: true)
+    defer { try? FileManager.default.removeItem(at: tempCache) }
+    final class Counter: @unchecked Sendable { var fetches = 0; var updates = 0 }
+    let counter = Counter()
+    let pack = DanmakuEmojiPack(cacheDirectory: tempCache, fetcher: { _ in
+        counter.fetches += 1
+        return zipData
+    }, postUpdate: {
+        counter.updates += 1
+    })
+    let firstReady = await pack.prepare()
+    precondition(firstReady, "Synthetic CDN pack must unpack cleanly")
+    precondition(counter.fetches == 1 && counter.updates == 1 && pack.entryCount == 4)
+    precondition(pack.imageName(for: "微笑") == "weixiao", "First plist entry must not be skipped")
+    precondition(pack.imageName(for: "爱慕") == "aimu")
+    precondition(pack.imageName(for: "狗头") == "kan" && pack.imageName(for: "doge") == "kan", "Aliases resolve to canonical archive image")
+    precondition(pack.imageName(for: "送花") == "meigui")
+    precondition(pack.imageName(for: "bad") == nil, "Unsafe image keys must be rejected")
+    precondition(pack.pngData(for: "aimu") == pngHeader)
+
+    let tokenized = DanmakuEmoji.tokenize("好[爱慕]\u{FFFC}[DOGE][没看够][未知]") { pack.imageName(for: $0) }
+    precondition(tokenized == [
+        .text("好"),
+        .image(imageName: "aimu", code: "爱慕"),
+        .image(imageName: "kan", code: "DOGE"),
+        .text("🥺[未知]"),
+    ], "Tokens must combine CDN images, Unicode fallbacks, sticker stripping and verbatim unknowns")
+
+    // Second pack instance reuses the extracted cache on disk without hitting the network.
+    let cachedPack = DanmakuEmojiPack(cacheDirectory: tempCache, fetcher: { _ in
+        counter.fetches += 1
+        throw URLError(.notConnectedToInternet)
+    }, postUpdate: {})
+    let cachedReady = await cachedPack.prepare()
+    precondition(cachedReady && counter.fetches == 1 && cachedPack.imageName(for: "微笑") == "weixiao")
+
+    // Network failure degrades cleanly to Unicode fallback.
+    let failCache = FileManager.default.temporaryDirectory.appendingPathComponent("DanmakuEmojiFail-\(UUID().uuidString)", isDirectory: true)
+    defer { try? FileManager.default.removeItem(at: failCache) }
+    let offlinePack = DanmakuEmojiPack(cacheDirectory: failCache, fetcher: { _ in throw URLError(.notConnectedToInternet) }, postUpdate: {})
+    let offlineReady = await offlinePack.prepare()
+    precondition(!offlineReady && !offlinePack.isReady && offlinePack.imageName(for: "爱慕") == nil)
 
     // Dedupe keeps the last of duplicate ids, sorts by offset.
     let duplicated = [

@@ -135,6 +135,147 @@ enum PlaybackQuality {
     }
 }
 
+/// Configurable action for left or right vertical swipe during landscape full-screen playback.
+enum LandscapeVerticalGesture: String, CaseIterable, Identifiable, Codable, Sendable {
+    case brightness
+    case volume
+    case none
+
+    var id: String { rawValue }
+
+    var label: String {
+        switch self {
+        case .brightness: return "调节亮度"
+        case .volume: return "调节音量"
+        case .none: return "关闭"
+        }
+    }
+
+    static func fromStored(_ raw: String?, default fallback: LandscapeVerticalGesture) -> LandscapeVerticalGesture {
+        raw.flatMap(LandscapeVerticalGesture.init(rawValue:)) ?? fallback
+    }
+}
+
+/// Configurable action for direct horizontal swipe (without holding first) during landscape full-screen playback.
+enum LandscapeHorizontalGesture: String, CaseIterable, Identifiable, Codable, Sendable {
+    case seek
+    case none
+
+    var id: String { rawValue }
+
+    var label: String {
+        switch self {
+        case .seek: return "调节进度"
+        case .none: return "关闭"
+        }
+    }
+
+    static func fromStored(_ raw: String?, default fallback: LandscapeHorizontalGesture) -> LandscapeHorizontalGesture {
+        raw.flatMap(LandscapeHorizontalGesture.init(rawValue:)) ?? fallback
+    }
+}
+
+/// Persisted landscape full-screen gesture assignments; portrait keeps vertical episode paging untouched.
+struct PlayerGestureSettings: Equatable, Sendable {
+    var leftVertical: LandscapeVerticalGesture = .brightness
+    var rightVertical: LandscapeVerticalGesture = .volume
+    var horizontal: LandscapeHorizontalGesture = .seek
+
+    static let leftVerticalKey = "playerGestureLeftVertical"
+    static let rightVerticalKey = "playerGestureRightVertical"
+    static let horizontalKey = "playerGestureHorizontal"
+
+    var hasAnyEnabled: Bool {
+        leftVertical != .none || rightVertical != .none || horizontal != .none
+    }
+
+    static func load(from defaults: UserDefaults) -> PlayerGestureSettings {
+        PlayerGestureSettings(
+            leftVertical: LandscapeVerticalGesture.fromStored(defaults.string(forKey: leftVerticalKey), default: .brightness),
+            rightVertical: LandscapeVerticalGesture.fromStored(defaults.string(forKey: rightVerticalKey), default: .volume),
+            horizontal: LandscapeHorizontalGesture.fromStored(defaults.string(forKey: horizontalKey), default: .seek)
+        )
+    }
+
+    func store(in defaults: UserDefaults) {
+        defaults.set(leftVertical.rawValue, forKey: Self.leftVerticalKey)
+        defaults.set(rightVertical.rawValue, forKey: Self.rightVerticalKey)
+        defaults.set(horizontal.rawValue, forKey: Self.horizontalKey)
+    }
+}
+
+/// Active landscape drag gesture kind once direction is locked.
+enum LandscapeGestureKind: Equatable, Sendable {
+    case brightness
+    case volume
+    case horizontalSeek
+}
+
+/// Pure gesture arbitration and scaling math shared between UIKit gesture handling and offline tests.
+enum PlayerGestureRules {
+    static func mayStartLandscapeDrag(
+        downX: Double,
+        downY: Double,
+        width: Double,
+        height: Double,
+        leftEdge: Double,
+        rightEdge: Double,
+        topEdge: Double,
+        bottomEdge: Double
+    ) -> Bool {
+        width > 0 && height > 0 &&
+            downX >= leftEdge && downX <= width - rightEdge &&
+            downY >= topEdge && downY <= height - bottomEdge
+    }
+
+    static func resolveLandscapeGestureKind(
+        downX: Double,
+        width: Double,
+        dx: Double,
+        dy: Double,
+        settings: PlayerGestureSettings
+    ) -> LandscapeGestureKind? {
+        guard width > 0 else { return nil }
+        if abs(dy) >= abs(dx) {
+            let action = downX < width * 0.5 ? settings.leftVertical : settings.rightVertical
+            switch action {
+            case .brightness: return .brightness
+            case .volume: return .volume
+            case .none: return nil
+            }
+        } else {
+            switch settings.horizontal {
+            case .seek: return .horizontalSeek
+            case .none: return nil
+            }
+        }
+    }
+
+    static func adjustedVerticalLevel(
+        startLevel: Double,
+        totalDy: Double,
+        containerHeight: Double,
+        maxSpan: Double = 360
+    ) -> Double {
+        let span = max(1, min(containerHeight * 0.65, maxSpan))
+        let clampedStart = min(max(startLevel, 0), 1)
+        return min(max(clampedStart - totalDy / span, 0), 1)
+    }
+
+    static func batteryPercent(from level: Float) -> Int? {
+        guard level.isFinite, level >= 0 else { return nil }
+        return min(max(Int((level * 100).rounded()), 0), 100)
+    }
+
+    static func formatClock(_ date: Date, locale: Locale = .current, timeZone: TimeZone = .current) -> String {
+        let formatter = DateFormatter()
+        formatter.locale = locale
+        formatter.timeZone = timeZone
+        formatter.dateFormat = "HH:mm"
+        return formatter.string(from: date)
+    }
+}
+
 struct FilterOption: Identifiable, Hashable, Sendable {
     let id: String
     let name: String

@@ -89,7 +89,7 @@ struct SettingsView: View {
                 } label: {
                     SettingsHubRow(
                         title: "播放设置",
-                        subtitle: "连播、画中画、画质、倍速与弹幕",
+                        subtitle: "连播、画中画、画质、倍速、弹幕与手势",
                         status: PlaybackSpeed.label(model.speed),
                         symbol: "play.fill",
                         tint: .blue
@@ -454,6 +454,33 @@ struct PlaybackSettingsView: View {
             } footer: {
                 Text("播放页仍可随时微调显示区域、字号、透明度、速度与密度。")
             }
+
+            Section {
+                Picker("左侧上下滑动", selection: $model.playerGestures.leftVertical) {
+                    ForEach(LandscapeVerticalGesture.allCases) { option in
+                        Text(option.label).tag(option)
+                    }
+                }
+                .accessibilityIdentifier("settings.gesture.left")
+
+                Picker("右侧上下滑动", selection: $model.playerGestures.rightVertical) {
+                    ForEach(LandscapeVerticalGesture.allCases) { option in
+                        Text(option.label).tag(option)
+                    }
+                }
+                .accessibilityIdentifier("settings.gesture.right")
+
+                Picker("横向左右滑动", selection: $model.playerGestures.horizontal) {
+                    ForEach(LandscapeHorizontalGesture.allCases) { option in
+                        Text(option.label).tag(option)
+                    }
+                }
+                .accessibilityIdentifier("settings.gesture.horizontal")
+            } header: {
+                Text("横屏手势设置")
+            } footer: {
+                Text("仅横屏全屏播放时生效，竖屏仍保持上下滑切集。长按画面仍可临时加速，长按后左右拖动可随时调节进度。")
+            }
         }
         .scrollContentBackground(.hidden)
         .appBackground(model.appearance)
@@ -506,7 +533,7 @@ struct AccountSettingsView: View {
         if account.hasCredentials {
             return account.state
         }
-        return "登录后查看云收藏并管理同步"
+        return "登录后同步收藏与观看历史"
     }
 
     private var syncToggleFooter: String {
@@ -596,7 +623,7 @@ struct AccountSettingsView: View {
                         quickStatButton(value: visibleHistoryCount, label: "观看历史") {
                             openHistory = true
                         }
-                        quickStatButton(value: account.favorites.count, label: "云收藏", emphasized: true) {
+                        quickStatButton(value: model.visibleFavorites.count, label: "收藏", emphasized: true) {
                             accountSectionTarget = AccountSectionRoute(section: 0)
                         }
                         quickStatButton(value: account.likes.count, label: "点赞") {
@@ -717,7 +744,7 @@ struct AccountSettingsView: View {
             } header: {
                 Text("账号管理")
             } footer: {
-                Text("观看历史会合并本机记录和当前账号记录。开启同步后，只上传此后的观看进度。账号凭据经加密保存在本机，退出不会删除本机收藏与观看记录。")
+                Text("观看历史与收藏会在登录后自动合并展示。开启同步后，只上传此后的观看进度。账号凭据经加密保存在本机，退出不会删除未登录时的记录。")
             }
         }
         .scrollContentBackground(.hidden)
@@ -742,7 +769,7 @@ struct AccountSettingsView: View {
             Button("退出", role: .destructive) { account.logout() }
             Button("取消", role: .cancel) {}
         } message: {
-            Text("退出后将清理本机加密账号缓存并停止同步，本机收藏与观看记录会继续保留。")
+            Text("退出后将清理本机加密账号缓存并停止同步，未登录时的本地记录会继续保留。")
         }
     }
 
@@ -871,7 +898,7 @@ struct StorageSettingsView: View {
 
                 CacheCategoryRow(
                     title: "封面图片缓存",
-                    subtitle: "首页、榜单与片单剧集封面",
+                    subtitle: "首页、榜单与收藏剧集封面",
                     bytes: snapshot.imageBytes,
                     dotColor: .blue,
                     enabled: !loading && !clearing && snapshot.imageBytes > 0,
@@ -893,7 +920,7 @@ struct StorageSettingsView: View {
             } header: {
                 Text("分类清理")
             } footer: {
-                Text("清理缓存仅删除临时播放、图片与安装包文件，不会移除登录状态、本机收藏和观看记录。")
+                Text("清理缓存仅删除临时播放、图片与安装包文件，不会移除登录状态、收藏与观看记录。")
             }
         }
         .scrollContentBackground(.hidden)

@@ -9,8 +9,8 @@ final class HongguoQATests: XCTestCase {
         app.launchArguments = ["-theme", "immersive", "-hasChosenTheme", "YES", "-updates.checkOnLaunch", "NO"]
         app.launch()
         if app.buttons["开始发现好故事"].waitForExistence(timeout: 5) { app.buttons["开始发现好故事"].tap() }
-        XCTAssertTrue(app.tabBars.buttons["剧场"].waitForExistence(timeout: 15))
-        app.tabBars.buttons["剧场"].tap()
+        XCTAssertTrue(app.tabBars.buttons["发现"].waitForExistence(timeout: 15))
+        app.tabBars.buttons["发现"].tap()
         XCTAssertTrue(app.buttons["搜索短剧"].waitForExistence(timeout: 15))
         app.buttons["搜索短剧"].tap()
         let input = app.textFields["搜索剧名或关键词"]
@@ -90,7 +90,7 @@ final class HongguoQATests: XCTestCase {
         XCTAssertTrue(app.tabBars.buttons["首页"].waitForExistence(timeout: 10))
         capture("02-home")
         app.tabBars.buttons["片单"].tap()
-        XCTAssertTrue(app.staticTexts["从一部好剧开始"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.staticTexts["把喜欢的故事留在这里"].waitForExistence(timeout: 5))
         capture("03-library-empty")
         app.tabBars.buttons["我的"].tap(); capture("04-my")
         app.buttons["my.settings"].tap()
@@ -99,7 +99,7 @@ final class HongguoQATests: XCTestCase {
         app.tabBars.buttons["首页"].tap()
         XCTAssertTrue(app.buttons["立即播放"].firstMatch.waitForExistence(timeout: 35))
         capture("06-immersive-home")
-        app.tabBars.buttons["剧场"].tap()
+        app.tabBars.buttons["发现"].tap()
         XCTAssertTrue(app.buttons["搜索短剧"].waitForExistence(timeout: 10))
         capture("07-discover")
         app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "筛选条件")).firstMatch.tap()
@@ -115,7 +115,7 @@ final class HongguoQATests: XCTestCase {
         let play = app.buttons["播放第 1 集"].firstMatch
         XCTAssertTrue(play.waitForExistence(timeout: 30))
         capture("09-detail")
-        if app.buttons["本机收藏"].exists { app.buttons["本机收藏"].tap() }
+        if app.buttons["detail.favorite"].exists { app.buttons["detail.favorite"].tap() }
         play.tap()
         XCTAssertTrue(app.buttons["关闭播放器"].waitForExistence(timeout: 10))
         XCTAssertTrue(app.buttons["暂停"].waitForExistence(timeout: 90))
@@ -146,7 +146,7 @@ final class HongguoQATests: XCTestCase {
         XCTAssertTrue(app.buttons["暂停"].waitForExistence(timeout: 90))
         capture("12c-third-episode")
         app.buttons["关闭播放器"].tap()
-        app.tabBars.buttons["追剧"].tap()
+        app.tabBars.buttons["片单"].tap()
         let resume = app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "继续观看")).firstMatch
         XCTAssertTrue(resume.waitForExistence(timeout: 10))
         capture("13-library-history")
@@ -166,7 +166,7 @@ final class HongguoQATests: XCTestCase {
         continueAfterFailure = false
         let app = XCUIApplication(bundleIdentifier: "com.ooiua.hongguo.ios")
         app.launch()
-        app.tabBars.buttons["追剧"].tap()
+        app.tabBars.buttons["片单"].tap()
         app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "有间客栈")).firstMatch.tap()
         XCTAssertTrue(app.buttons["暂停"].waitForExistence(timeout: 90))
         let video = app.buttons["视频画面"]

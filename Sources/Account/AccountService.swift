@@ -135,6 +135,7 @@ final class AccountService: ObservableObject {
     @Published private(set) var stats: AccountStats?
     @Published private(set) var listErrors: [String] = []
     @Published private(set) var pendingFavorites = Set<String>()
+    @Published private(set) var favoriteBusyIDs = Set<String>()
     @Published private(set) var pendingProgressCount = 0
     @Published private(set) var lastSyncAt: Date?
     @Published var progressUploadsEnabled = UserDefaults.standard.bool(forKey: "account.progressUploadsEnabled") {
@@ -146,6 +147,7 @@ final class AccountService: ObservableObject {
     private var credentials: AccountCredentials?
     private(set) var profileID = ""
     private var generation = UUID()
+    private var favoriteOptimistic = [String: (drama: Drama, add: Bool)]()
     private var pendingProgress = [String:CloudProgressUpload]() {
         didSet { pendingProgressCount = pendingProgress.count }
     }
@@ -166,7 +168,7 @@ final class AccountService: ObservableObject {
                 pendingProgressCount = pendingProgress.count
                 state = "登录态待验证"
             }
-        } catch { message = "账号缓存暂时无法读取，可重新登录；本机片单不受影响。" }
+        } catch { message = "账号缓存暂时无法读取，可重新登录；未登录记录不受影响。" }
     }
     var hasCredentials: Bool { credentials != nil }
     var playbackToken: UUID { generation }
@@ -193,7 +195,7 @@ final class AccountService: ObservableObject {
         AccountTransport.shared.cancelAndReset()
         cancelUploads(); pendingProgress = [:]
         generation = UUID(); authenticated = false
-        profileID = ""; nickname = ""; avatarURL = ""; favorites = []; history = []; reservations = []; likes = []; stats = nil; pendingFavorites = []; lastSyncAt = nil
+        profileID = ""; nickname = ""; avatarURL = ""; favorites = []; history = []; reservations = []; likes = []; stats = nil; pendingFavorites = []; favoriteBusyIDs = []; favoriteOptimistic = [:]; lastSyncAt = nil
         credentials = AccountCredentials(cookie: cookie, source: source, deviceID: deviceID, installID: installID)
         await verify()
     }
@@ -236,7 +238,7 @@ final class AccountService: ObservableObject {
             }
             guard ticket == generation else { return }
             if !profileID.isEmpty && profileID != rawID {
-                expire(); message = "账号身份发生变化，请重新登录后再读取云片单。"; return
+                expire(); message = "账号身份发生变化，请重新登录后再同步数据。"; return
             }
             profileID = rawID; nickname = ProtocolJSON.text(data["user_name"])
             if nickname.isEmpty { nickname = website.name ?? "红果用户" }
@@ -263,7 +265,7 @@ final class AccountService: ObservableObject {
         AccountTransport.shared.cancelAndReset()
         generation = UUID(); credentials = nil; profileID = ""; nickname = ""; avatarURL = ""
         authenticated = false; busy = false; state = "未登录"
-        favorites = []; history = []; reservations = []; likes = []; stats = nil; listErrors = []; pendingFavorites = []; lastSyncAt = nil
+        favorites = []; history = []; reservations = []; likes = []; stats = nil; listErrors = []; pendingFavorites = []; favoriteBusyIDs = []; favoriteOptimistic = [:]; lastSyncAt = nil
         do { try AccountVault.clear(); message = nil } catch { message = "账号已退出，但本机加密缓存清理失败，请重试退出。" }
     }
 
@@ -274,11 +276,11 @@ final class AccountService: ObservableObject {
         do {
             let result = try await fetchFavorites(candidate)
             guard ticket == generation else { return }
-            favorites = result; pendingFavorites.removeAll()
+            favorites = mergingOptimisticFavorites(result); pendingFavorites.removeAll()
         } catch {
             guard ticket == generation else { return }
             if handleExpired(error) { return }
-            listErrors.append("账户收藏：" + safeMessage(error))
+            listErrors.append("收藏：" + safeMessage(error))
         }
         do {
             let result = try await fetchHistory(candidate)
@@ -455,31 +457,73 @@ final class AccountService: ObservableObject {
     }
 
     func toggleFavorite(_ drama: Drama) async {
-        guard authenticated, let candidate = credentials, !busy else { return }
+        await setFavorite(drama, add: !isFavorite(drama))
+    }
+
+    func setFavorite(_ drama: Drama, add: Bool) async {
+        guard authenticated, let candidate = credentials else { return }
+        guard !favoriteBusyIDs.contains(drama.id) else { return }
         guard !pendingFavorites.contains(drama.id) else { await refresh(); return }
-        let ticket = generation; busy = true; message = nil
-        defer { if ticket == generation { busy = false } }
+        let ticket = generation
+        let wasPresent = favorites.contains { $0.id == drama.id }
+        favoriteBusyIDs.insert(drama.id)
+        favoriteOptimistic[drama.id] = (drama, add)
+        favorites = mergingOptimisticFavorites(favorites)
+        message = nil
+        defer {
+            if ticket == generation {
+                favoriteBusyIDs.remove(drama.id)
+                favoriteOptimistic.removeValue(forKey: drama.id)
+            }
+        }
         do {
             let before = try await fetchFavorites(candidate)
             guard ticket == generation else { return }
-            let add = !before.contains { $0.id == drama.id }
-            var entry: [String:Any] = ["book_id":drama.id,"book_type":2,"modify_time":Int64(Date().timeIntervalSince1970 * 1000),"video_shelf_operate_type":add ? 0 : 1]
+            if before.contains(where: { $0.id == drama.id }) == add {
+                favoriteOptimistic.removeValue(forKey: drama.id)
+                favorites = mergingOptimisticFavorites(before)
+                try persist()
+                message = add ? "已收藏" : "已取消收藏"
+                return
+            }
+            var entry: [String: Any] = ["book_id": drama.id, "book_type": 2, "modify_time": Int64(Date().timeIntervalSince1970 * 1000), "video_shelf_operate_type": add ? 0 : 1]
             if !add { entry["group_name"] = "" }
-            var body: [String:Any] = ["is_cancelled":false,"update_bookshelf_video_list":[entry]]
-            if add { body["shark_extra"] = ["enter_from":"MainFragmentActivity","previous_page":"","page_list":"MainFragmentActivity","is_active_behavior":"true","inactive_type":"0"] }
+            var body: [String: Any] = ["is_cancelled": false, "update_bookshelf_video_list": [entry]]
+            if add { body["shark_extra"] = ["enter_from": "MainFragmentActivity", "previous_page": "", "page_list": "MainFragmentActivity", "is_active_behavior": "true", "inactive_type": "0"] }
             pendingFavorites.insert(drama.id)
             _ = try await appJSON(candidate, path: "/reading/bookapi/bookshelf/video/update/v1/", body: ProtocolJSON.data(body))
             let confirmed = try await fetchFavorites(candidate)
             guard ticket == generation else { return }
-            favorites = confirmed
+            favoriteOptimistic.removeValue(forKey: drama.id)
+            favorites = mergingOptimisticFavorites(confirmed)
             guard confirmed.contains(where: { $0.id == drama.id }) == add else {
-                throw HGError.message("收藏请求已提交，云片单尚未确认。请刷新核对，不要重复提交。")
+                throw HGError.message("收藏请求已提交，云端尚未确认。请刷新核对，不要重复提交。")
             }
-            pendingFavorites.remove(drama.id); try persist(); message = add ? "账号收藏已确认" : "账号取消收藏已确认"
+            pendingFavorites.remove(drama.id); try persist(); message = add ? "已收藏" : "已取消收藏"
         } catch {
             guard ticket == generation else { return }
+            favoriteOptimistic.removeValue(forKey: drama.id)
+            if !pendingFavorites.contains(drama.id) {
+                if wasPresent {
+                    if !favorites.contains(where: { $0.id == drama.id }) { favorites.insert(drama, at: 0) }
+                } else {
+                    favorites.removeAll { $0.id == drama.id }
+                }
+            }
             if !handleExpired(error) { message = safeMessage(error) }
         }
+    }
+
+    private func mergingOptimisticFavorites(_ base: [Drama]) -> [Drama] {
+        var result = base
+        for (id, op) in favoriteOptimistic {
+            if op.add {
+                if !result.contains(where: { $0.id == id }) { result.insert(op.drama, at: 0) }
+            } else {
+                result.removeAll { $0.id == id }
+            }
+        }
+        return unique(result)
     }
 
     /// Returns the website profile's avatar and name, used when the app profile has none.
@@ -688,7 +732,7 @@ final class AccountService: ObservableObject {
         cancelUploads(); pendingProgress = [:]
         generation = UUID(); AccountTransport.shared.cancelAndReset()
         credentials = nil; authenticated = false; busy = false; state = "登录已过期"
-        nickname = ""; avatarURL = ""; profileID = ""; favorites = []; history = []; reservations = []; likes = []; stats = nil; pendingFavorites = []; lastSyncAt = nil
+        nickname = ""; avatarURL = ""; profileID = ""; favorites = []; history = []; reservations = []; likes = []; stats = nil; pendingFavorites = []; favoriteBusyIDs = []; favoriteOptimistic = [:]; lastSyncAt = nil
         message = "登录会话已失效，请重新登录。"
         try? AccountVault.clear()
     }

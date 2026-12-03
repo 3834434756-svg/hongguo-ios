@@ -175,11 +175,12 @@ private struct ImmersiveFeed: View {
                 } else {
                     ScrollView(.vertical) {
                         LazyVStack(spacing: 0) {
+                            let fullWidth = outer.size.width + insets.leading + insets.trailing
+                            let fullHeight = outer.size.height + insets.top + insets.bottom
                             ForEach(Array(loader.dramas.enumerated()), id: \.element.id) { index, drama in
                                 ImmersivePage(drama: drama, index: index, insets: insets,
-                                              roomy: outer.size.height + insets.top + insets.bottom >= 640, preview: preview)
-                                    .frame(width: outer.size.width + insets.leading + insets.trailing,
-                                           height: outer.size.height + insets.top + insets.bottom)
+                                              roomy: fullHeight >= 640, wide: fullWidth >= 600, preview: preview)
+                                    .frame(width: fullWidth, height: fullHeight)
                                     .id(drama.id)
                             }
                         }.scrollTargetLayout()
@@ -193,7 +194,10 @@ private struct ImmersiveFeed: View {
                     if isLast, let banner { endBanner(banner).padding(.top, insets.top + 64) }
                 }
                 // Side insets too: the iPhone Duo cover screen puts the status bar and camera along the trailing edge.
-                topBar.padding(.top, insets.top).padding(.leading, insets.leading).padding(.trailing, insets.trailing)
+                topBar
+                    .padding(.top, insets.top).padding(.leading, insets.leading).padding(.trailing, insets.trailing)
+                    .opacity(preview.holding ? 0.14 : 1)
+                    .animation(.easeOut(duration: 0.2), value: preview.holding)
             }.ignoresSafeArea()
         }
         .onChange(of: current) { _, _ in prefetch(); syncPreview() }
@@ -222,21 +226,22 @@ private struct ImmersiveFeed: View {
 
     private var topBar: some View {
         HStack(spacing: 0) {
-            Button { load(true) } label: { Image(systemName: "arrow.clockwise").font(.system(size: 18, weight: .semibold)).frame(width: 44, height: 44) }
+            Button { load(true) } label: { Image(systemName: "arrow.clockwise").font(.system(size: 18, weight: .semibold)).frame(width: 44, height: 44).shadow(color: .black.opacity(0.55), radius: 4, y: 1) }
                 .accessibilityLabel("刷新推荐")
-            HStack(spacing: 16) {
+            HStack(spacing: 18) {
                 ForEach(feeds, id: \.0) { value, name in
                     let selected = feed == value
                     Button { feed = value } label: {
                         VStack(spacing: 4) {
-                            Text(name).font(.system(size: selected ? 17 : 16, weight: selected ? .bold : .medium))
-                                .foregroundStyle(.white.opacity(selected ? 1 : 0.7)).fixedSize()
-                            Capsule().fill(selected ? Color.white : .clear).frame(width: 18, height: 3)
+                            Text(name).font(.system(size: selected ? 17 : 15, weight: selected ? .bold : .medium))
+                                .foregroundStyle(.white.opacity(selected ? 1 : 0.72)).fixedSize()
+                                .shadow(color: .black.opacity(0.55), radius: 4, y: 1)
+                            Capsule().fill(selected ? Color(hex: 0xFF805F) : .clear).frame(width: 16, height: 3)
                         }.frame(minHeight: 44)
                     }.buttonStyle(.plain).accessibilityAddTraits(selected ? .isSelected : [])
                 }
             }.frame(maxWidth: .infinity)
-            NavigationLink { SearchView() } label: { Image(systemName: "magnifyingglass").font(.system(size: 18, weight: .semibold)).frame(width: 44, height: 44) }
+            NavigationLink { SearchView() } label: { Image(systemName: "magnifyingglass").font(.system(size: 18, weight: .semibold)).frame(width: 44, height: 44).shadow(color: .black.opacity(0.55), radius: 4, y: 1) }
                 .accessibilityLabel("搜索")
         }.foregroundStyle(.white).padding(.horizontal, 8).padding(.top, 2)
     }
@@ -273,12 +278,15 @@ private struct ImmersivePage: View {
     let index: Int
     let insets: EdgeInsets
     let roomy: Bool
+    let wide: Bool
     @ObservedObject var preview: FeedPreview
     @EnvironmentObject private var model: AppModel
     @EnvironmentObject private var library: LibraryStore
+    @ObservedObject private var account = AccountService.shared
+    @State private var summaryExpanded = false
 
     var body: some View {
-        ZStack(alignment: .bottomLeading) {
+        ZStack(alignment: .bottom) {
             // The cover only paints the page; a fill-scaled image must not widen the layout of the overlays.
             Color.black.overlay {
                 AsyncImage(url: URL(string: drama.coverURL)) { phase in
@@ -295,8 +303,15 @@ private struct ImmersivePage: View {
                 FeedGestureView(tap: { preview.play(drama) }, holdBegan: {}, holdEnded: {})
             }
             if active && preview.paused && !preview.ended {
-                Image(systemName: "play.fill").font(.system(size: 54)).foregroundStyle(.white.opacity(0.8))
-                    .frame(maxWidth: .infinity, maxHeight: .infinity).allowsHitTesting(false)
+                Image(systemName: "play.fill")
+                    .font(.system(size: 32, weight: .semibold))
+                    .foregroundStyle(.white.opacity(0.94))
+                    .offset(x: 2)
+                    .frame(width: 68, height: 68)
+                    .background(.black.opacity(0.42), in: Circle())
+                    .overlay(Circle().stroke(.white.opacity(0.24), lineWidth: 0.75))
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .allowsHitTesting(false)
             }
             if active && preview.holding {
                 HoldSpeedBadge()
@@ -304,67 +319,198 @@ private struct ImmersivePage: View {
                     .allowsHitTesting(false).transition(.opacity)
             }
             VStack(spacing: 0) {
-                LinearGradient(colors: [.black.opacity(0.6), .clear], startPoint: .top, endPoint: .bottom).frame(height: 180)
+                LinearGradient(colors: [.black.opacity(0.52), .clear], startPoint: .top, endPoint: .bottom).frame(height: 108)
                 Spacer(minLength: 0)
-                LinearGradient(colors: [.clear, .black.opacity(0.88)], startPoint: .top, endPoint: .bottom).frame(height: 380)
+                LinearGradient(stops: [
+                    .init(color: .clear, location: 0),
+                    .init(color: .black.opacity(0.18), location: 0.44),
+                    .init(color: .black.opacity(0.88), location: 1)
+                ], startPoint: .top, endPoint: .bottom).frame(height: roomy ? 236 : 196)
             }.allowsHitTesting(false)
-            VStack(alignment: .leading, spacing: 8) {
-                HStack(alignment: .bottom, spacing: 12) {
-                    VStack(alignment: .leading, spacing: 8) {
-                        NavigationLink { DetailView(drama: drama) } label: {
-                            HStack(alignment: .center, spacing: 6) {
-                                Text(drama.title)
-                                    .font(.system(size: 20, weight: .bold))
-                                    .foregroundStyle(.white)
-                                    .lineLimit(2)
-                                    .multilineTextAlignment(.leading)
-                                Image(systemName: "chevron.right")
-                                    .font(.system(size: 11, weight: .bold))
-                                    .foregroundStyle(.white.opacity(0.94))
-                                    .frame(width: 22, height: 22)
-                                    .background(.white.opacity(0.16), in: Circle())
-                            }
-                            .padding(.vertical, 2)
-                            .contentShape(Rectangle())
+
+            // Left column: status/heat badge + title + collapsible summary + play button with preview progress.
+            // Right column: bottom-aligned 收藏 & 选集 aligned with the play button.
+            HStack(alignment: .bottom, spacing: 14) {
+                VStack(alignment: .leading, spacing: 7) {
+                    statusPill
+                    NavigationLink { DetailView(drama: drama) } label: {
+                        HStack(alignment: .center, spacing: 6) {
+                            Text(drama.title)
+                                .font(.system(size: 20, weight: .bold))
+                                .foregroundStyle(.white)
+                                .lineLimit(2)
+                                .multilineTextAlignment(.leading)
+                                .shadow(color: .black.opacity(0.55), radius: 4, y: 1)
+                            Image(systemName: "chevron.right")
+                                .font(.system(size: 11, weight: .bold))
+                                .foregroundStyle(.white.opacity(0.95))
+                                .frame(width: 22, height: 22)
+                                .background(.white.opacity(0.18), in: Circle())
+                        }
+                        .padding(.vertical, 1)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("查看《\(drama.title)》详情")
+                    .accessibilityIdentifier("immersive_detail_\(index)")
+
+                    if roomy && !drama.summary.isEmpty {
+                        Button { withAnimation(.easeOut(duration: 0.18)) { summaryExpanded.toggle() } } label: {
+                            Text(drama.summary)
+                                .font(.footnote)
+                                .foregroundStyle(.white.opacity(0.82))
+                                .lineLimit(summaryExpanded ? 3 : 1)
+                                .multilineTextAlignment(.leading)
+                                .shadow(color: .black.opacity(0.55), radius: 3, y: 1)
+                                .frame(maxWidth: .infinity, alignment: .leading)
                         }
                         .buttonStyle(.plain)
-                        .accessibilityLabel("查看《\(drama.title)》详情")
-                        .accessibilityIdentifier("immersive_detail_\(index)")
-                        Text([active && preview.player != nil ? "第 1 集" : nil, drama.episodeCount > 0 ? "全 \(drama.episodeCount) 集" : nil].compactMap { $0 }.joined(separator: " · "))
-                            .font(.footnote).foregroundStyle(.white.opacity(0.8))
-                        if roomy && !drama.summary.isEmpty { Text(drama.summary).font(.footnote).foregroundStyle(.white.opacity(0.82)).lineLimit(2) }
-                    }.frame(maxWidth: .infinity, alignment: .leading)
-                    VStack(spacing: roomy ? 14 : 6) {
-                        let favorite = library.isFavorite(drama)
-                        Button { library.toggleFavorite(drama) } label: { rail(favorite ? "star.fill" : "star", favorite ? "已追" : "追剧", tint: favorite ? Color(hex: 0xFFC56B) : .white) }
-                            .accessibilityIdentifier("immersive_favorite_\(index)")
-                        NavigationLink { DetailView(drama: drama) } label: { rail("square.grid.2x2", "选集") }.accessibilityIdentifier("immersive_episodes_\(index)")
-                    }.buttonStyle(.plain)
+                    }
+
+                    playButton
+                        .padding(.top, 2)
                 }
-                // After episode 1 ends, the same button turns into 继续播放 for episode 2.
-                let continues = continueEpisode != nil
-                Button { playFull() } label: {
-                    ZStack {
-                        HStack(spacing: 6) {
-                            if model.openingDramaID == drama.id { ProgressView().tint(.white) } else { Image(systemName: continues ? "forward.end.fill" : "play.fill") }
-                            Text(continues ? "继续播放" : "立即播放").font(.system(size: 15, weight: .semibold))
-                            if let next = continueEpisode { Text(verbatim: "· 第 \(next.index) 集").font(.system(size: 14)).foregroundStyle(.white.opacity(0.85)) }
-                            else if drama.episodeCount > 0 { Text(verbatim: "· 全 \(drama.episodeCount) 集").font(.system(size: 14)).foregroundStyle(.white.opacity(0.75)) }
-                        }.id(continues)
-                            .transition(.asymmetric(insertion: .move(edge: .bottom).combined(with: .opacity), removal: .move(edge: .top).combined(with: .opacity)))
-                    }.foregroundStyle(.white).frame(maxWidth: .infinity, minHeight: 48)
-                        .background(continues ? Color(hex: 0xC94426) : Color.white.opacity(0.16), in: RoundedRectangle(cornerRadius: 12))
-                        .clipShape(RoundedRectangle(cornerRadius: 12))
-                        .scaleEffect(continues ? 1.02 : 1)
-                }.buttonStyle(.plain).padding(.trailing, 6).accessibilityIdentifier("immersive_play_\(index)")
-                    .animation(.spring(response: 0.45, dampingFraction: 0.78), value: continues)
-                if roomy { Text("上滑看下一部").font(.caption2).foregroundStyle(.white.opacity(0.55)).frame(maxWidth: .infinity) }
-            }.padding(.leading, 16 + insets.leading).padding(.trailing, 10 + insets.trailing).padding(.bottom, 16 + insets.bottom)
+                .frame(maxWidth: .infinity, alignment: .leading)
+
+                VStack(spacing: roomy ? 14 : 8) {
+                    let favorite = model.isFavorite(drama)
+                    let favBusy = model.isFavoriteBusy(drama)
+                    Button { model.toggleFavorite(drama) } label: {
+                        rail(favorite ? "star.fill" : "star", favorite ? "已收藏" : "收藏",
+                             tint: favorite ? Color(hex: 0xFFC56B) : .white)
+                            .opacity(favBusy ? 0.65 : 1)
+                    }
+                    .disabled(favBusy)
+                    .accessibilityLabel(favorite ? "取消收藏" : "收藏")
+                    .accessibilityIdentifier("immersive_favorite_\(index)")
+
+                    NavigationLink { DetailView(drama: drama) } label: {
+                        rail("square.grid.2x2", "选集")
+                    }
+                    .accessibilityIdentifier("immersive_episodes_\(index)")
+                }
+                .buttonStyle(.plain)
+            }
+            .frame(maxWidth: wide ? 560 : .infinity)
+            .padding(.leading, 16 + insets.leading)
+            .padding(.trailing, 12 + insets.trailing)
+            .padding(.bottom, 16 + insets.bottom)
+            .opacity(active && preview.holding ? 0.14 : 1)
         }.animation(.easeOut(duration: 0.2), value: preview.holding)
     }
 
     private var active: Bool { preview.dramaID == drama.id }
     private var continueEpisode: Episode? { active && preview.ended ? preview.detail?.episodes.dropFirst().first : nil }
+    private var totalEpisodes: Int { (active ? preview.detail?.episodes.count : nil) ?? drama.episodeCount }
+    private var heatLabel: String {
+        guard active, let detail = preview.detail else { return "" }
+        return SeriesMetricFormat.heatDisplay(hotScore: detail.hotScore, heatText: detail.heatText)
+    }
+    private var watchedEntry: LibraryEntry? {
+        guard let entry = model.progress(for: drama.id), entry.episodeIndex > 1 else { return nil }
+        return entry
+    }
+
+    private var statusPill: some View {
+        let continues = continueEpisode != nil
+        let statusText: String = {
+            if continues { return "EP.01 已看完" }
+            if let watched = watchedEntry { return "看至第 \(watched.episodeIndex) 集" }
+            if active && preview.player != nil { return "试播 · EP.01" }
+            if totalEpisodes > 0 { return "全 \(totalEpisodes) 集" }
+            return "精选短剧"
+        }()
+        return HStack(spacing: 6) {
+            Circle()
+                .fill(continues ? Color(hex: 0xFFC56B) : Color(hex: 0xFF805F))
+                .frame(width: 6, height: 6)
+            Text(statusText)
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundStyle(.white.opacity(0.92))
+                .lineLimit(1)
+            if !heatLabel.isEmpty {
+                Text("|")
+                    .font(.system(size: 10))
+                    .foregroundStyle(.white.opacity(0.4))
+                Text("\(heatLabel)热播")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(Color(hex: 0xFFD0B8))
+                    .lineLimit(1)
+            }
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 4)
+        .background(.black.opacity(0.46), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).stroke(.white.opacity(0.14), lineWidth: 0.75))
+    }
+
+    private var playButton: some View {
+        let continues = continueEpisode != nil
+        let clampedProgress = active ? min(max(continues ? 1.0 : preview.progress, 0), 1) : 0
+        return Button { playFull() } label: {
+            ZStack {
+                HStack(spacing: 6) {
+                    if model.openingDramaID == drama.id {
+                        ProgressView().tint(.white)
+                    } else {
+                        Image(systemName: continues ? "forward.end.fill" : "play.fill")
+                            .font(.system(size: 13, weight: .semibold))
+                    }
+                    Text(continues ? "继续播放" : "立即播放")
+                        .font(.system(size: 14, weight: .semibold))
+                    if let next = continueEpisode {
+                        Text(verbatim: "· 第 \(next.index) 集")
+                            .font(.system(size: 13))
+                            .foregroundStyle(.white.opacity(0.88))
+                    } else if totalEpisodes > 0 {
+                        Text(verbatim: "· 全 \(totalEpisodes) 集")
+                            .font(.system(size: 13))
+                            .foregroundStyle(.white.opacity(0.8))
+                    }
+                }
+                .id(continues)
+                .transition(.asymmetric(insertion: .move(edge: .bottom).combined(with: .opacity), removal: .move(edge: .top).combined(with: .opacity)))
+                .frame(maxWidth: .infinity, minHeight: roomy ? 46 : 42)
+                .padding(.horizontal, 12)
+            }
+            .foregroundStyle(.white)
+            .background {
+                ZStack(alignment: .leading) {
+                    if continues {
+                        Color(hex: 0xC94426)
+                    } else {
+                        Color.white.opacity(0.16)
+                        if active && preview.player != nil {
+                            GeometryReader { bar in
+                                LinearGradient(
+                                    colors: [
+                                        Color(hex: 0xC94426).opacity(0.46),
+                                        Color(hex: 0xFF805F).opacity(0.68),
+                                        Color(hex: 0xFFD099).opacity(0.76)
+                                    ],
+                                    startPoint: .leading,
+                                    endPoint: .trailing
+                                )
+                                .frame(width: bar.size.width * CGFloat(clampedProgress), height: bar.size.height)
+                                .animation(.linear(duration: 0.26), value: clampedProgress)
+                            }
+                            .allowsHitTesting(false)
+                        }
+                    }
+                }
+            }
+            .overlay(
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .stroke(continues ? Color(hex: 0xFFC58A).opacity(0.45) : .white.opacity(0.22), lineWidth: 0.75)
+            )
+            .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+            .scaleEffect(continues ? 1.02 : 1)
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(continues ? "继续播放" : "立即播放")
+        .accessibilityIdentifier("immersive_play_\(index)")
+        .animation(.spring(response: 0.45, dampingFraction: 0.78), value: continues)
+    }
 
     /// 立即播放 continues the preview in the full player from where it is; after episode 1 ends, 继续播放 opens episode 2.
     private func playFull() {
@@ -377,9 +523,18 @@ private struct ImmersivePage: View {
 
     private func rail(_ symbol: String, _ label: String, tint: Color = .white) -> some View {
         VStack(spacing: 3) {
-            Image(systemName: symbol).font(.system(size: 26)).foregroundStyle(tint).frame(height: 32)
-            Text(label).font(.system(size: 12, weight: .semibold)).foregroundStyle(.white)
-        }.frame(minWidth: 52, minHeight: 52).contentShape(Rectangle())
+            Image(systemName: symbol)
+                .font(.system(size: 26))
+                .foregroundStyle(tint)
+                .frame(height: 30)
+                .shadow(color: .black.opacity(0.55), radius: 5, y: 2)
+            Text(label)
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundStyle(.white.opacity(0.95))
+                .shadow(color: .black.opacity(0.6), radius: 3, y: 1)
+        }
+        .frame(minWidth: 48, minHeight: 48)
+        .contentShape(Rectangle())
     }
 }
 
@@ -397,7 +552,7 @@ struct DiscoverView: View {
 
     var body: some View {
         CatalogColumns(spacing: 20) {
-            TabHeader(title: model.appearance == .immersive ? "剧场" : "发现")
+            TabHeader(title: "发现")
             HStack(spacing: 10) {
                 SearchEntry(title: "搜索剧名或关键词")
                 NavigationLink { RankView() } label: {
@@ -417,7 +572,7 @@ struct DiscoverView: View {
             }
             if loader.dramas.isEmpty && !loader.isLoading && loader.error == nil { EmptyStateView(symbol: "line.3.horizontal.decrease.circle", title: "没有符合条件的剧集", message: "试试减少筛选条件，或切换内容类型。") }
             LoadMoreView(loader: loader) { load(reset: loader.dramas.isEmpty) }
-        }.navigationTitle(model.appearance == .immersive ? "剧场" : "发现")
+        }.navigationTitle("发现")
             .appBackground(model.appearance).tabRoot(model.appearance)
             .refreshable { load(reset: true) }
             .task(id: genre) { selection = [:]; draft = [:]; load(reset: true); await loadFilters() }
