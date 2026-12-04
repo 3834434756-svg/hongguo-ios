@@ -61,9 +61,10 @@ final class DanmakuView: UIView {
         isAccessibilityElement = false
         isHidden = true
         updateTextStyle()
-        registerForTraitChanges([UITraitDisplayScale.self]) { (view: DanmakuView, _: UITraitCollection) in
-            view.layoutTracks(at: view.positionMs(), restyle: true)
-            view.setNeedsDisplay()
+        if #available(iOS 17.0, *) {
+            registerForTraitChanges([UITraitDisplayScale.self]) { (view: DanmakuView, _: UITraitCollection) in
+                view.updateDisplayScale()
+            }
         }
     }
 
@@ -164,6 +165,18 @@ final class DanmakuView: UIView {
         super.layoutSubviews()
         guard bounds.size != laidOutSize else { return }
         layoutTracks(at: positionMs(), restyle: false)
+        setNeedsDisplay()
+    }
+
+    override func traitCollectionDidChange(_ previousTraitCollection: UITraitCollection?) {
+        super.traitCollectionDidChange(previousTraitCollection)
+        if #unavailable(iOS 17.0), previousTraitCollection?.displayScale != traitCollection.displayScale {
+            updateDisplayScale()
+        }
+    }
+
+    private func updateDisplayScale() {
+        layoutTracks(at: positionMs(), restyle: true)
         setNeedsDisplay()
     }
 

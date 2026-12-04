@@ -26,6 +26,7 @@ struct PlayerScreen: View {
     @State private var dragging = false
     @State private var sliding = false
     @State private var slideTarget: Int?
+    @State private var slideCompletionTask: Task<Void, Never>?
     /// 清屏: only the picture remains until a tap or an inward pinch brings the controls back.
     @State private var cleanScreen = false
     /// Landscape switches episodes in place, without the portrait paging animation.
@@ -66,25 +67,7 @@ struct PlayerScreen: View {
                 VStack(spacing: 0) {
                     // The insets keep touches near the controls from reaching the picture; with the controls gone the whole screen responds.
                     Color.clear.frame(height: cleanScreen ? 0 : (geometry.size.height < 420 ? 58 : 70)).allowsHitTesting(false)
-                    VideoGestureView(enabled: !touchLocked && !sliding && !episodesVisible && !speedsVisible && !danmakuVisible && !detailVisible && (!session.scrubbing || seekDragStart != nil),
-                                     landscape: landscape,
-                                     canSeek: session.player != nil && session.rendered && session.duration > 0 && session.error == nil,
-                                     gestureSettings: model.playerGestures,
-                                     tap: videoTapped, doubleTap: videoDoubleTapped, holdBegan: { seekDragAbandoned = false; session.beginHold() }, holdEnded: session.endHold,
-                                     dragChanged: dragChanged, dragEnded: dragEnded, dragCancelled: dragCancelled,
-                                     seekBegan: { seekDragAbandoned = false; seekDragChanged(0) },
-                                     seekChanged: seekDragChanged, seekEnded: seekDragEnded, seekCancelled: seekDragCancelled,
-                                     landscapeEpisodeEnded: landscapeEpisodeEnded,
-                                     landscapeVerticalBegan: landscapeVerticalBegan,
-                                     landscapeVerticalChanged: landscapeVerticalChanged,
-                                     landscapeVerticalEnded: landscapeVerticalEnded,
-                                     landscapeVerticalCancelled: landscapeVerticalCancelled,
-                                     pinched: { if !landscape { cleanScreen = $0 } })
-                        .accessibilityElement().accessibilityLabel("视频画面").accessibilityHint(videoGestureHint).accessibilityAddTraits(.isButton)
-                        .accessibilityAction { session.toggle() }
-                        .accessibilityAction(named: cleanScreen ? "退出清屏" : "清屏播放") { cleanScreen.toggle() }
-                        .accessibilityAction(named: "下一集") { session.next() }
-                        .accessibilityAction(named: "上一集") { session.previous() }
+                    videoGestures
                     Color.clear.frame(height: cleanScreen ? 0 : (geometry.size.height < 420 ? 112 : 174)).allowsHitTesting(false)
                 }.ignoresSafeArea(edges: cleanScreen ? .all : []).allowsHitTesting(!touchLocked).accessibilityHidden(touchLocked).zIndex(1)
                 if let start = seekDragStart, session.duration > 0 {
@@ -145,7 +128,8 @@ struct PlayerScreen: View {
                 }
             }.foregroundStyle(.white)
             .animation(.easeOut(duration: 0.18), value: chromeHidden)
-            .onChange(of: geometry.safeAreaInsets, initial: true) { _, insets in playerInsets = insets }
+            .onAppear { playerInsets = geometry.safeAreaInsets }
+            .onChange(of: geometry.safeAreaInsets) { insets in playerInsets = insets }
         }
         // The picture sits behind everything at the full screen size, under the home indicator and the camera
         // housing as well, so full screen reaches every edge whatever space the controls take.
@@ -153,7 +137,7 @@ struct PlayerScreen: View {
             GeometryReader { full in
                 pages(height: full.size.height)
                     .onAppear { pageHeight = max(full.size.height, 1); landscape = full.size.width > full.size.height }
-                    .onChange(of: full.size) { _, size in pageHeight = max(size.height, 1); landscape = size.width > size.height }
+                    .onChange(of: full.size) { size in pageHeight = max(size.height, 1); landscape = size.width > size.height }
             }.background(.black).ignoresSafeArea().allowsHitTesting(false)
         }
         .preferredColorScheme(.dark).statusBarHidden(landscape).persistentSystemOverlays(landscape && chromeHidden ? .hidden : .automatic)
@@ -166,18 +150,26 @@ struct PlayerScreen: View {
                 surface.closedInBackground = { session.suspend() }
                 session.onSlide = { target in slide(to: target) }; session.start()
             }
-            .onDisappear { gestureHudHideTask?.cancel(); volumeController.cleanup(); session.stop(); surface.unbind(); InterfaceOrientationLock.lock(InterfaceOrientationLock.free, rotate: false) }
+            .onDisappear {
+                gestureHudHideTask?.cancel()
+                slideCompletionTask?.cancel()
+                slideCompletionTask = nil
+                volumeController.cleanup()
+                session.stop()
+                surface.unbind()
+                InterfaceOrientationLock.lock(InterfaceOrientationLock.free, rotate: false)
+            }
             // Only a real move to the background pauses: an episode that is playing then goes on in the small window
             // (the system starts it as the app leaves), and anything else stops as before.
-            .onChange(of: scenePhase) { _, phase in
+            .onChange(of: scenePhase) { phase in
                 guard phase == .background, !surface.pipActive, !surface.pipStarting else { return }
                 Task { @MainActor in
                     try? await Task.sleep(for: .milliseconds(700))
                     if UIApplication.shared.applicationState == .background, !surface.pipActive, !surface.pipStarting { session.suspend() }
                 }
             }
-            .onChange(of: landscape) { _, _ in touchLocked = false; cleanScreen = false; clearLandscapeGestureHud() }
-            .onChange(of: touchLocked) { _, _ in cleanScreen = false; session.endHold(); clearLandscapeGestureHud() }
+            .onChange(of: landscape) { _ in touchLocked = false; cleanScreen = false; clearLandscapeGestureHud() }
+            .onChange(of: touchLocked) { _ in cleanScreen = false; session.endHold(); clearLandscapeGestureHud() }
             .task(id: loadingPhase) { [phase = loadingPhase] in
                 guard session.switchedEpisode || session.seamlessTransition else { return }
                 try? await Task.sleep(for: .milliseconds(300))
@@ -185,26 +177,57 @@ struct PlayerScreen: View {
             }
             // An episode that changes mid-drag (autoplay at the end of a 2× hold, for example) ends that drag. The
             // gesture view's own cancellation can arrive during a view update, where its state change is dropped.
-            .onChange(of: session.index) { _, _ in if seekDragStart != nil { seekDragCancelled(); seekDragAbandoned = true } }
+            .onChange(of: session.index) { _ in if seekDragStart != nil { seekDragCancelled(); seekDragAbandoned = true } }
             // In full screen the controls step aside after a few seconds of playback.
             .task(id: autoHideKey) {
                 guard landscape, !touchLocked, !cleanScreen, !voiceOver, !switchControl, session.isPlaying, !session.scrubbing, !verticalGestureActive, !episodesVisible, !speedsVisible, !danmakuVisible, !detailVisible else { return }
                 try? await Task.sleep(for: .seconds(4))
                 if !Task.isCancelled { cleanScreen = true }
             }
-            .onChange(of: episodesVisible) { _, shown in if shown { session.endHold(); clearLandscapeGestureHud() } }
-            .onChange(of: speedsVisible) { _, shown in if shown { session.endHold(); clearLandscapeGestureHud() } }
-            .onChange(of: danmakuVisible) { _, shown in if shown { session.endHold(); clearLandscapeGestureHud() } }
-            .onChange(of: detailVisible) { _, shown in if shown { session.endHold(); clearLandscapeGestureHud() } }
-            .onChange(of: surface.pipActive) { _, active in if active { clearLandscapeGestureHud() } }
-            .onChange(of: session.app.preloadNext) { _, _ in session.preferencesChanged() }
-            .onChange(of: session.app.autoNext) { _, _ in session.preferencesChanged() }
+            .onChange(of: episodesVisible) { shown in if shown { session.endHold(); clearLandscapeGestureHud() } }
+            .onChange(of: speedsVisible) { shown in if shown { session.endHold(); clearLandscapeGestureHud() } }
+            .onChange(of: danmakuVisible) { shown in if shown { session.endHold(); clearLandscapeGestureHud() } }
+            .onChange(of: detailVisible) { shown in if shown { session.endHold(); clearLandscapeGestureHud() } }
+            .onChange(of: surface.pipActive) { active in if active { clearLandscapeGestureHud() } }
+            .onChange(of: session.app.preloadNext) { _ in session.preferencesChanged() }
+            .onChange(of: session.app.autoNext) { _ in session.preferencesChanged() }
             // Anything the viewer has to act on brings the controls back: an error, the end of the last episode, a pause they did not ask for.
-            .onChange(of: session.error) { _, error in if error != nil { cleanScreen = false } }
-            .onChange(of: session.endMessage) { _, message in if message != nil { cleanScreen = false } }
-            .onChange(of: session.isPlaying) { _, playing in
+            .onChange(of: session.error) { error in if error != nil { cleanScreen = false } }
+            .onChange(of: session.endMessage) { message in if message != nil { cleanScreen = false } }
+            .onChange(of: session.isPlaying) { playing in
                 if !playing, !session.buffering, !session.preparing, session.rendered, !dragging, !sliding { cleanScreen = false }
             }
+    }
+
+    private var videoGestures: some View {
+        VideoGestureView(
+            enabled: !touchLocked && !sliding && !episodesVisible && !speedsVisible && !danmakuVisible && !detailVisible && (!session.scrubbing || seekDragStart != nil),
+            landscape: landscape,
+            canSeek: session.player != nil && session.rendered && session.duration > 0 && session.error == nil,
+            gestureSettings: model.playerGestures,
+            tap: videoTapped,
+            doubleTap: videoDoubleTapped,
+            holdBegan: { seekDragAbandoned = false; session.beginHold() },
+            holdEnded: session.endHold,
+            dragChanged: dragChanged,
+            dragEnded: dragEnded,
+            dragCancelled: dragCancelled,
+            seekBegan: { seekDragAbandoned = false; seekDragChanged(0) },
+            seekChanged: seekDragChanged,
+            seekEnded: seekDragEnded,
+            seekCancelled: seekDragCancelled,
+            landscapeEpisodeEnded: landscapeEpisodeEnded,
+            landscapeVerticalBegan: landscapeVerticalBegan,
+            landscapeVerticalChanged: landscapeVerticalChanged,
+            landscapeVerticalEnded: landscapeVerticalEnded,
+            landscapeVerticalCancelled: landscapeVerticalCancelled,
+            pinched: { if !landscape { cleanScreen = $0 } }
+        )
+        .accessibilityElement().accessibilityLabel("视频画面").accessibilityHint(videoGestureHint).accessibilityAddTraits(.isButton)
+        .accessibilityAction { session.toggle() }
+        .accessibilityAction(named: cleanScreen ? "退出清屏" : "清屏播放") { cleanScreen.toggle() }
+        .accessibilityAction(named: "下一集") { session.next() }
+        .accessibilityAction(named: "上一集") { session.previous() }
     }
 
     /// A tap toggles controls and a double tap anywhere pauses or resumes.
@@ -448,15 +471,38 @@ struct PlayerScreen: View {
     }
 
     private func commitSlide(to target: Int) {
-        let direction: CGFloat = target > session.index ? 1 : -1
-        sliding = true; slideTarget = target
-        withAnimation(.easeInOut(duration: 0.32)) { dragOffset = -direction * pageHeight } completion: {
-            var transaction = Transaction(); transaction.disablesAnimations = true
-            withTransaction(transaction) {
-                session.load(index: target, startAt: 0)
-                dragOffset = 0; slideTarget = nil; sliding = false
+        let destination = target > session.index ? -pageHeight : pageHeight
+        let duration = 0.32
+        let animation = Animation.easeInOut(duration: duration)
+        sliding = true
+        slideTarget = target
+        if #available(iOS 17, *) {
+            withAnimation(animation) { dragOffset = destination } completion: {
+                finishSlide(to: target)
             }
-            if scenePhase != .active { session.suspend() }
+        } else {
+            withAnimation(animation) { dragOffset = destination }
+            // The animation completion overload starts with iOS 17. Keep the same slide duration on iOS 16.
+            slideCompletionTask = Task { @MainActor in
+                try? await Task.sleep(for: .seconds(duration))
+                guard !Task.isCancelled else { return }
+                slideCompletionTask = nil
+                finishSlide(to: target)
+            }
+        }
+    }
+
+    private func finishSlide(to target: Int) {
+        var transaction = Transaction()
+        transaction.disablesAnimations = true
+        withTransaction(transaction) {
+            session.load(index: target, startAt: 0)
+            dragOffset = 0
+            slideTarget = nil
+            sliding = false
+        }
+        if scenePhase != .active || UIApplication.shared.applicationState == .background {
+            session.suspend()
         }
     }
 

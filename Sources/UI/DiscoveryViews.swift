@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 
 private struct CatalogColumns<Controls: View, Results: View>: View {
     let spacing: CGFloat
@@ -55,9 +56,9 @@ struct HomeView: View {
         .navigationTitle("")
         .navigationBarTitleDisplayMode(.inline)
         .task { if loader.dramas.isEmpty { load(reset: true) } }
-        .onChange(of: feed) { _, _ in load(reset: true) }
+        .onChange(of: feed) { _ in load(reset: true) }
         // Login, logout or switching account changes whose feed 猜你喜欢 shows.
-        .onChange(of: account.guessOwner) { _, _ in if feed == "guess" { load(reset: true) } }
+        .onChange(of: account.guessOwner) { _ in if feed == "guess" { load(reset: true) } }
     }
 
     private var refreshButton: some View {
@@ -90,10 +91,26 @@ struct HomeView: View {
         }.refreshable { load(reset: true) }
     }
 
-    private var feedSelector: some View {
+    @ViewBuilder private var feedSelector: some View {
+        if #available(iOS 17, *) {
+            feedSelectorScroll.defaultScrollAnchor(.trailing)
+        } else {
+            ScrollViewReader { proxy in
+                feedSelectorScroll.onAppear {
+                    if let trailing = feeds.last?.0 { proxy.scrollTo(trailing, anchor: .trailing) }
+                }
+            }
+        }
+    }
+
+    private var feedSelectorScroll: some View {
         ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 9) { ForEach(feeds, id: \.0) { value, name in ChoiceChip(title: name, selected: feed == value) { feed = value } } }
-        }.defaultScrollAnchor(.trailing)
+            HStack(spacing: 9) {
+                ForEach(feeds, id: \.0) { value, name in
+                    ChoiceChip(title: name, selected: feed == value) { feed = value }.id(value)
+                }
+            }
+        }
     }
 
     private func featured(_ drama: Drama) -> some View {
@@ -160,7 +177,9 @@ private struct ImmersiveFeed: View {
     let load: (Bool) -> Void
     @EnvironmentObject private var model: AppModel
     @EnvironmentObject private var library: LibraryStore
+    @Environment(\.colorScheme) private var colorScheme
     @State private var current: String?
+    @State private var legacyDetail: Drama?
     @StateObject private var preview = FeedPreview()
     @State private var visible = false
     @Environment(\.scenePhase) private var scenePhase
@@ -173,24 +192,11 @@ private struct ImmersiveFeed: View {
                 if loader.dramas.isEmpty {
                     placeholder.frame(maxWidth: .infinity, maxHeight: .infinity)
                 } else {
-                    ScrollView(.vertical) {
-                        LazyVStack(spacing: 0) {
-                            let fullWidth = outer.size.width + insets.leading + insets.trailing
-                            let fullHeight = outer.size.height + insets.top + insets.bottom
-                            ForEach(Array(loader.dramas.enumerated()), id: \.element.id) { index, drama in
-                                ImmersivePage(drama: drama, index: index, insets: insets,
-                                              roomy: fullHeight >= 640, wide: fullWidth >= 600, preview: preview)
-                                    .frame(width: fullWidth, height: fullHeight)
-                                    .id(drama.id)
-                            }
-                        }.scrollTargetLayout()
-                    }
-                    .scrollTargetBehavior(.paging)
-                    .scrollIndicators(.hidden)
-                    // Anchored at the top so folding or unfolding iPhone Duo keeps the current page whole after the resize.
-                    .scrollPosition(id: $current, anchor: .top)
-                    .ignoresSafeArea()
-                    .accessibilityIdentifier("immersive_feed")
+                    let size = CGSize(width: outer.size.width + insets.leading + insets.trailing,
+                                      height: outer.size.height + insets.top + insets.bottom)
+                    pages(size: size, insets: insets)
+                        .ignoresSafeArea()
+                        .accessibilityIdentifier("immersive_feed")
                     if isLast, let banner { endBanner(banner).padding(.top, insets.top + 64) }
                 }
                 // Side insets too: the iPhone Duo cover screen puts the status bar and camera along the trailing edge.
@@ -200,14 +206,47 @@ private struct ImmersiveFeed: View {
                     .animation(.easeOut(duration: 0.2), value: preview.holding)
             }.ignoresSafeArea()
         }
-        .onChange(of: current) { _, _ in prefetch(); syncPreview() }
-        .onChange(of: loader.dramas.first?.id) { _, _ in current = loader.dramas.first?.id; syncPreview() }
+        .onChange(of: current) { _ in prefetch(); syncPreview() }
+        .onChange(of: loader.dramas.first?.id) { first in current = first; syncPreview() }
         // Only the visible, foreground feed plays: pushing a page, switching tab, opening the full player or
         // backgrounding releases the preview, and coming back starts the current page again.
         .onAppear { visible = true; model.feedOnScreen = true; syncPreview() }
         .onDisappear { visible = false; model.feedOnScreen = false; model.refreshSystemAppearance(); preview.stop() }
-        .onChange(of: model.playback == nil) { _, _ in syncPreview() }
-        .onChange(of: scenePhase) { _, _ in syncPreview() }
+        .onChange(of: model.playback == nil) { _ in syncPreview() }
+        .onChange(of: scenePhase) { _ in syncPreview() }
+        .navigationDestination(isPresented: Binding(get: { legacyDetail != nil }, set: { if !$0 { legacyDetail = nil } })) {
+            if let legacyDetail { DetailView(drama: legacyDetail) }
+        }
+    }
+
+    @ViewBuilder private func pages(size: CGSize, insets: EdgeInsets) -> some View {
+        if #available(iOS 17, *) {
+            ScrollView(.vertical) {
+                LazyVStack(spacing: 0) {
+                    ForEach(Array(loader.dramas.enumerated()), id: \.element.id) { index, drama in
+                        page(drama, index: index, size: size, insets: insets).id(drama.id)
+                    }
+                }.scrollTargetLayout()
+            }
+            .scrollTargetBehavior(.paging)
+            .scrollIndicators(.hidden)
+            // Keep the current page whole when the device folds or unfolds.
+            .scrollPosition(id: $current, anchor: .top)
+        } else {
+            LegacyImmersivePager(dramas: loader.dramas, current: $current) { index, drama in
+                page(drama, index: index, size: size, insets: insets, openDetail: { legacyDetail = drama })
+                    .environmentObject(model)
+                    .environmentObject(library)
+                    .environment(\.colorScheme, colorScheme)
+                    .ignoresSafeArea()
+            }
+        }
+    }
+
+    private func page(_ drama: Drama, index: Int, size: CGSize, insets: EdgeInsets, openDetail: (() -> Void)? = nil) -> some View {
+        ImmersivePage(drama: drama, index: index, insets: insets, roomy: size.height >= 640, wide: size.width >= 600,
+                      preview: preview, openDetail: openDetail)
+            .frame(width: size.width, height: size.height)
     }
 
     private func syncPreview() {
@@ -273,6 +312,115 @@ private struct ImmersiveFeed: View {
     }
 }
 
+/// UIKit supplies vertical paging on iOS 16. Only the current and adjacent cards are hosted.
+private struct LegacyImmersivePager<Page: View>: UIViewControllerRepresentable {
+    let dramas: [Drama]
+    @Binding var current: String?
+    let page: (Int, Drama) -> Page
+
+    func makeCoordinator() -> Coordinator { Coordinator(self) }
+
+    func makeUIViewController(context: Context) -> UIPageViewController {
+        let controller = UIPageViewController(transitionStyle: .scroll, navigationOrientation: .vertical, options: nil)
+        controller.dataSource = context.coordinator
+        controller.delegate = context.coordinator
+        controller.view.backgroundColor = .black
+        context.coordinator.showCurrentPage(in: controller)
+        return controller
+    }
+
+    func updateUIViewController(_ controller: UIPageViewController, context: Context) {
+        context.coordinator.parent = self
+        context.coordinator.showCurrentPage(in: controller)
+    }
+
+    @MainActor final class Coordinator: NSObject, UIPageViewControllerDataSource, UIPageViewControllerDelegate {
+        var parent: LegacyImmersivePager
+        private var swipingFrom: String?
+        private var firstDramaAtSwipe: String?
+
+        init(_ parent: LegacyImmersivePager) { self.parent = parent }
+
+        func showCurrentPage(in controller: UIPageViewController) {
+            guard swipingFrom == nil, !parent.dramas.isEmpty else { return }
+            let index = parent.dramas.firstIndex { $0.id == parent.current } ?? 0
+            let drama = parent.dramas[index]
+            if let visible = controller.viewControllers?.first as? HostingPage, visible.dramaID == drama.id {
+                visible.rootView = parent.page(index, drama)
+                let nextID = parent.dramas.dropFirst(index + 1).first?.id
+                if visible.nextDramaID != nextID {
+                    // The data source may have already reported the end before more recommendations loaded.
+                    visible.nextDramaID = nextID
+                    controller.setViewControllers([visible], direction: .forward, animated: false)
+                }
+            } else {
+                controller.setViewControllers([hostingPage(at: index)], direction: .forward, animated: false)
+            }
+        }
+
+        func pageViewController(_ controller: UIPageViewController, viewControllerBefore page: UIViewController) -> UIViewController? {
+            adjacentPage(to: page, step: -1)
+        }
+
+        func pageViewController(_ controller: UIPageViewController, viewControllerAfter page: UIViewController) -> UIViewController? {
+            adjacentPage(to: page, step: 1)
+        }
+
+        func pageViewController(_ controller: UIPageViewController, willTransitionTo pending: [UIViewController]) {
+            swipingFrom = parent.current ?? parent.dramas.first?.id
+            firstDramaAtSwipe = parent.dramas.first?.id
+            if let page = pending.first as? HostingPage, let index = index(of: page) {
+                page.rootView = parent.page(index, parent.dramas[index])
+            }
+        }
+
+        func pageViewController(_ controller: UIPageViewController, didFinishAnimating finished: Bool,
+                                previousViewControllers: [UIViewController], transitionCompleted completed: Bool) {
+            let feedUnchanged = firstDramaAtSwipe == parent.dramas.first?.id
+            let expectedPage = parent.current ?? parent.dramas.first?.id
+            let previousPageID = (previousViewControllers.first as? HostingPage)?.dramaID
+            let selectionUnchanged = swipingFrom == expectedPage && previousPageID == expectedPage
+            swipingFrom = nil
+            firstDramaAtSwipe = nil
+            if completed, feedUnchanged, selectionUnchanged,
+               let page = controller.viewControllers?.first as? HostingPage, index(of: page) != nil {
+                parent.current = page.dramaID
+            } else {
+                showCurrentPage(in: controller)
+            }
+        }
+
+        private func index(of page: HostingPage) -> Int? {
+            parent.dramas.firstIndex { $0.id == page.dramaID }
+        }
+
+        private func adjacentPage(to page: UIViewController, step: Int) -> UIViewController? {
+            guard let page = page as? HostingPage, let index = index(of: page),
+                  parent.dramas.indices.contains(index + step) else { return nil }
+            return hostingPage(at: index + step)
+        }
+
+        private func hostingPage(at index: Int) -> HostingPage {
+            let drama = parent.dramas[index]
+            return HostingPage(dramaID: drama.id, nextDramaID: parent.dramas.dropFirst(index + 1).first?.id,
+                               rootView: parent.page(index, drama))
+        }
+    }
+
+    private final class HostingPage: UIHostingController<Page> {
+        let dramaID: String
+        var nextDramaID: String?
+
+        init(dramaID: String, nextDramaID: String?, rootView: Page) {
+            self.dramaID = dramaID
+            self.nextDramaID = nextDramaID
+            super.init(rootView: rootView)
+        }
+
+        @MainActor required dynamic init?(coder aDecoder: NSCoder) { nil }
+    }
+}
+
 private struct ImmersivePage: View {
     let drama: Drama
     let index: Int
@@ -280,6 +428,7 @@ private struct ImmersivePage: View {
     let roomy: Bool
     let wide: Bool
     @ObservedObject var preview: FeedPreview
+    let openDetail: (() -> Void)?
     @EnvironmentObject private var model: AppModel
     @EnvironmentObject private var library: LibraryStore
     @ObservedObject private var account = AccountService.shared
@@ -333,7 +482,7 @@ private struct ImmersivePage: View {
             HStack(alignment: .bottom, spacing: 14) {
                 VStack(alignment: .leading, spacing: 7) {
                     statusPill
-                    NavigationLink { DetailView(drama: drama) } label: {
+                    detailLink {
                         HStack(alignment: .center, spacing: 6) {
                             Text(drama.title)
                                 .font(.system(size: 20, weight: .bold))
@@ -384,7 +533,7 @@ private struct ImmersivePage: View {
                     .accessibilityLabel(favorite ? "取消收藏" : "收藏")
                     .accessibilityIdentifier("immersive_favorite_\(index)")
 
-                    NavigationLink { DetailView(drama: drama) } label: {
+                    detailLink {
                         rail("square.grid.2x2", "选集")
                     }
                     .accessibilityIdentifier("immersive_episodes_\(index)")
@@ -397,6 +546,14 @@ private struct ImmersivePage: View {
             .padding(.bottom, 16 + insets.bottom)
             .opacity(active && preview.holding ? 0.14 : 1)
         }.animation(.easeOut(duration: 0.2), value: preview.holding)
+    }
+
+    @ViewBuilder private func detailLink<Label: View>(@ViewBuilder label: () -> Label) -> some View {
+        if let openDetail {
+            Button(action: openDetail, label: label)
+        } else {
+            NavigationLink { DetailView(drama: drama) } label: { label() }
+        }
     }
 
     private var active: Bool { preview.dramaID == drama.id }

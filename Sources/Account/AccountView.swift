@@ -205,7 +205,7 @@ struct AccountPosterLists: View {
                 else { posterGrid(account.reservations.map { ($0.drama, $0.online ? "已上线" : reservationLabel($0), nil, $0.online) }) }
             }
         }
-        .navigationDestination(item: $opening) { DetailView(drama: $0.drama, resume: $0.resume) }
+        .navigationDestination(forItem: $opening) { DetailView(drama: $0.drama, resume: $0.resume) }
     }
     /// An upcoming reservation: the platform text, else its publish date, else that none is announced yet.
     private func reservationLabel(_ reservation: CloudReservation) -> String {
@@ -413,7 +413,7 @@ private struct AccountLoginMethods: View {
             VStack(spacing: 16) {
                 Picker("登录方式", selection: $method) { ForEach(LoginMethod.allCases) { Text($0.rawValue).tag($0) } }
                     .pickerStyle(.segmented)
-                    .onChange(of: method) { _, value in
+                    .onChange(of: method) { value in
                         login.cancel(); code = ""
                         if value == .qr { login.startQR(onSuccess: completed) }
                     }
@@ -425,7 +425,7 @@ private struct AccountLoginMethods: View {
                 if let message = login.message { Text(message).font(.footnote).foregroundStyle(model.appearance.accent).frame(maxWidth: .infinity, alignment: .leading) }
             }.padding(.vertical, 6).buttonStyle(.plain)
         }.disabled(disabled)
-            .onChange(of: login.busy) { _, busy in if !busy { resending = false; submitted = false } }
+            .onChange(of: login.busy) { busy in if !busy { resending = false; submitted = false } }
     }
 
     /// Stays on the code step while a resend or verification is in flight.
@@ -468,7 +468,7 @@ private struct AccountLoginMethods: View {
                 TextField("手机号", text: $phoneText)
                     .keyboardType(.phonePad).textContentType(.telephoneNumber).disabled(login.busy)
                     // Rewrites only input that is not plain digits, such as an autofilled +86: rewriting on every key drops fast keystrokes.
-                    .onChange(of: phoneText) { _, value in let digits = WebLoginRules.phoneDigits(value); if digits != value { phoneText = digits } }
+                    .onChange(of: phoneText) { value in let digits = WebLoginRules.phoneDigits(value); if digits != value { phoneText = digits } }
                 if !phone.isEmpty && !login.busy {
                     Button { phoneText = "" } label: { Image(systemName: "xmark.circle.fill").foregroundStyle(model.appearance.muted) }.accessibilityLabel("清空手机号")
                 }
@@ -488,7 +488,7 @@ private struct AccountLoginMethods: View {
         fieldBackground {
             TextField("短信验证码", text: $code).keyboardType(.numberPad).textContentType(.oneTimeCode).focused($codeFocused)
                 .font(.title3.monospacedDigit()).multilineTextAlignment(.center).disabled(login.busy)
-                .onChange(of: code) { _, value in let digits = String(value.filter(\.isNumber).prefix(8)); if digits != value { code = digits } }
+                .onChange(of: code) { value in let digits = String(value.filter(\.isNumber).prefix(8)); if digits != value { code = digits } }
         }.onAppear { codeFocused = true }
         primary(submitted ? "正在验证…" : "验证并登录", enabled: !login.busy && code.count >= 4) {
             submitted = true; login.verifySMS(code, onSuccess: completedPhone); code = ""

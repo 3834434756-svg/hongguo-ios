@@ -83,7 +83,7 @@ struct UpdateView: View {
         .alert("软件源", isPresented: Binding(get: { copyMessage != nil }, set: { if !$0 { copyMessage = nil } })) {
             Button("好") { copyMessage = nil }
         } message: { Text(copyMessage ?? "") }
-        .onChange(of: scenePhase) { _, phase in if phase == .background { service.cancel() } }
+        .onChange(of: scenePhase) { phase in if phase == .background { service.cancel() } }
         .onDisappear { service.cancel() }
     }
 }

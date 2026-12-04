@@ -158,6 +158,23 @@ struct HeaderIcon: View {
 }
 
 extension View {
+    @ViewBuilder
+    func navigationDestination<Item: Hashable, Destination: View>(
+        forItem item: Binding<Item?>,
+        @ViewBuilder destination: @escaping (Item) -> Destination
+    ) -> some View {
+        if #available(iOS 17.0, *) {
+            navigationDestination(item: item, destination: destination)
+        } else {
+            navigationDestination(isPresented: Binding(
+                get: { item.wrappedValue != nil },
+                set: { if !$0 { item.wrappedValue = nil } }
+            )) {
+                if let value = item.wrappedValue { destination(value) }
+            }
+        }
+    }
+
     func appBackground(_ theme: ThemeColors) -> some View { self.background(theme.background.ignoresSafeArea()).toolbarBackground(theme.background, for: .navigationBar).toolbarBackground(.visible, for: .navigationBar) }
     /// Pages pushed from 我的 (settings, account) cover the tab bar, like Android's full-screen settings.
     func secondaryPage() -> some View { self.toolbar(.hidden, for: .tabBar) }

@@ -37,7 +37,11 @@ struct DanmakuSettingsPanel: View {
     private var settings: DanmakuSettings { model.danmaku }
 
     var body: some View {
-        ScrollView { options }.scrollBounceBehavior(.basedOnSize)
+        if #available(iOS 16.4, *) {
+            ScrollView { options }.scrollBounceBehavior(.basedOnSize)
+        } else {
+            ScrollView { options }
+        }
     }
 
     private var options: some View {

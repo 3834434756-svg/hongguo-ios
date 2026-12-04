@@ -756,7 +756,7 @@ struct AccountSettingsView: View {
         .navigationDestination(isPresented: $openHistory) {
             PlayHistoryView()
         }
-        .navigationDestination(item: $accountSectionTarget) { route in
+        .navigationDestination(forItem: $accountSectionTarget) { route in
             AccountView(initialSection: route.section)
         }
         .sheet(isPresented: $showImport) {

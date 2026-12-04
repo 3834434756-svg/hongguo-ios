@@ -29,15 +29,7 @@ struct DetailView: View {
                         ScrollView { information.padding(16) }.frame(width: geometry.size.width * 0.47)
                         Divider()
                     }
-                    // Keep the same scroll view and episode IDs while the metadata moves to its own column.
-                    ScrollView {
-                        VStack(alignment: .leading, spacing: 24) {
-                            if !wide { information }
-                            episodePicker
-                        }.padding(wide ? 16 : 20)
-                    }
-                    .scrollPosition(id: $visibleEpisodeID, anchor: .top)
-                    .frame(maxWidth: .infinity)
+                    episodeScroll(wide: wide).frame(maxWidth: .infinity)
                 }
                 .safeAreaInset(edge: .bottom, spacing: 0) { playButton }
                 .accessibilityHidden(showReviews)
@@ -72,6 +64,21 @@ struct DetailView: View {
             .fullScreenCover(isPresented: $showPosterPreview) {
                 PosterOriginalPreview(drama: detail?.drama ?? drama)
             }
+    }
+
+    @ViewBuilder private func episodeScroll(wide: Bool) -> some View {
+        // Keep the same scroll view and episode IDs while the metadata moves to its own column.
+        let scroll = ScrollView {
+            VStack(alignment: .leading, spacing: 24) {
+                if !wide { information }
+                episodePicker
+            }.padding(wide ? 16 : 20)
+        }
+        if #available(iOS 17, *) {
+            scroll.scrollPosition(id: $visibleEpisodeID, anchor: .top)
+        } else {
+            scroll
+        }
     }
 
     @ViewBuilder private var playButton: some View {
@@ -215,7 +222,7 @@ struct DetailView: View {
                     Text(label).font(.caption).foregroundStyle(model.appearance.accent)
                 }
                 if detail.episodes.isEmpty { EmptyStateView(symbol: "film", title: "暂无可播放剧集", message: "可以稍后重试获取选集。") }
-                LazyVGrid(columns: [GridItem(.adaptive(minimum: 47), spacing: 10)], spacing: 10) {
+                let grid = LazyVGrid(columns: [GridItem(.adaptive(minimum: 47), spacing: 10)], spacing: 10) {
                     ForEach(displayed, id: \.element.id) { index, episode in
                         Button { selected = index; model.play(detail, index: index, resume: resume) } label: {
                             Text("\(episode.index)").font(.subheadline.weight(selected == index ? .bold : .regular)).frame(maxWidth: .infinity).frame(height: 46)
@@ -223,7 +230,12 @@ struct DetailView: View {
                                 .background(selected == index ? model.appearance.accent : model.appearance.surface, in: RoundedRectangle(cornerRadius: 11))
                         }.buttonStyle(.plain).id(episode.id).accessibilityLabel("播放第 \(episode.index) 集")
                     }
-                }.scrollTargetLayout()
+                }
+                if #available(iOS 17, *) {
+                    grid.scrollTargetLayout()
+                } else {
+                    grid
+                }
             }
         }
     }
@@ -452,13 +464,7 @@ private struct PosterOriginalPreview: View {
                 .onTapGesture { dismiss() }
             AsyncImage(url: URL(string: drama.coverURL)) { phase in
                 if let image = phase.image {
-                    image.resizable().scaledToFit()
-                        .scaleEffect(scale)
-                        .gesture(
-                            MagnifyGesture()
-                                .onChanged { value in scale = min(max(lastScale * value.magnification, 1), 3.5) }
-                                .onEnded { _ in lastScale = scale }
-                        )
+                    zoomablePoster(image)
                         .onTapGesture(count: 2) {
                             withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) {
                                 scale = scale > 1.1 ? 1 : 2.2
@@ -486,5 +492,26 @@ private struct PosterOriginalPreview: View {
             .accessibilityIdentifier("detail.posterClose")
         }
         .preferredColorScheme(.dark)
+    }
+
+    @ViewBuilder private func zoomablePoster(_ image: Image) -> some View {
+        let poster = image.resizable().scaledToFit().scaleEffect(scale)
+        if #available(iOS 17, *) {
+            poster.gesture(
+                MagnifyGesture()
+                    .onChanged { updateScale($0.magnification) }
+                    .onEnded { _ in lastScale = scale }
+            )
+        } else {
+            poster.gesture(
+                MagnificationGesture()
+                    .onChanged { updateScale($0) }
+                    .onEnded { _ in lastScale = scale }
+            )
+        }
+    }
+
+    private func updateScale(_ magnification: CGFloat) {
+        scale = min(max(lastScale * magnification, 1), 3.5)
     }
 }

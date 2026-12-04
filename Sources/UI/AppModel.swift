@@ -69,9 +69,9 @@ struct PlaybackRequest: Identifiable {
     let recordsLocalHistory: Bool
 }
 
-@MainActor @Observable
-final class TabSelection {
-    var index = 0
+@MainActor
+final class TabSelection: ObservableObject {
+    @Published var index = 0
 }
 
 @MainActor
@@ -113,11 +113,12 @@ final class AppModel: ObservableObject {
     /// Applied to the window directly: `preferredColorScheme(nil)` does not reliably return to the system after an explicit value.
     var windowStyle: UIUserInterfaceStyle { currentMode == .system && !feedForcesDark ? .unspecified : (isDark ? .dark : .light) }
     private var windowScene: UIWindowScene? { UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first }
-    private var systemAppearanceRegistration: (any UITraitChangeRegistration)?
+    private var observingSystemAppearance = false
 
     func applyWindowStyle() {
         let style = windowStyle
         windowScene?.windows.forEach { $0.overrideUserInterfaceStyle = style }
+        if style == .unspecified { refreshSystemAppearance() }
     }
     /// The scene's traits ignore the windows' override, so this always reads the real system setting.
     func refreshSystemAppearance() {
@@ -127,8 +128,9 @@ final class AppModel: ObservableObject {
     func startAppearanceTracking() {
         refreshSystemAppearance()
         applyWindowStyle()
-        guard systemAppearanceRegistration == nil, let windowScene else { return }
-        systemAppearanceRegistration = windowScene.registerForTraitChanges([UITraitUserInterfaceStyle.self]) { [weak self] (_: UIWindowScene, _: UITraitCollection) in
+        guard #available(iOS 17.0, *), !observingSystemAppearance, let windowScene else { return }
+        observingSystemAppearance = true
+        windowScene.registerForTraitChanges([UITraitUserInterfaceStyle.self]) { [weak self] (_: UIWindowScene, _: UITraitCollection) in
             self?.refreshSystemAppearance()
         }
     }

@@ -43,8 +43,8 @@ struct LibraryView: View {
                 }.padding(.horizontal, 20).padding(.top, wide ? 6 : 8).padding(.bottom, 20)
             }
         }.navigationTitle("片单").appBackground(model.appearance).tabRoot(model.appearance)
-            .onChange(of: owner) { _, _ in editing = false; section = 0 }
-            .onChange(of: section) { _, _ in editing = false }
+            .onChange(of: owner) { _ in editing = false; section = 0 }
+            .onChange(of: section) { _ in editing = false }
     }
 
     private var sectionPicker: some View {
@@ -94,7 +94,7 @@ private struct LibraryGrid: View {
                 }
                 if owner == nil && !entries.isEmpty { Text("未登录时收藏与历史各最多保留 200 部，登录红果账号后可跨设备同步。").font(.caption).lineSpacing(4).foregroundStyle(model.appearance.muted).padding(.top, 12) }
         }
-        .onChange(of: entries.isEmpty) { _, empty in if empty { editing = false } }
+        .onChange(of: entries.isEmpty) { empty in if empty { editing = false } }
     }
 
     private func libraryCell(_ entry: LibraryEntry) -> some View {
@@ -169,7 +169,7 @@ struct PlayHistoryView: View {
         }
         .appBackground(model.appearance).navigationTitle("播放历史").navigationBarTitleDisplayMode(.inline).secondaryPage()
         .toolbar { ToolbarItem(placement: .topBarTrailing) { LibraryActions(favorites: false, owner: showsAccount ? account.historyOwner : nil, editing: $editing) } }
-        .onChange(of: showsAccount) { _, _ in editing = false }
+        .onChange(of: showsAccount) { _ in editing = false }
     }
 }
 
