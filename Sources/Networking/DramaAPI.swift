@@ -420,13 +420,14 @@ actor DramaAPI {
 
     /// `acceptUndeclared`: rows whose encrypt_info carries no encrypt flag at all are taken as plain; the media index
     /// is checked separately before playback.
-    /// `quality`: 空 / auto / best 时按「H.264 优先、清晰度优先」自动选流；指定如 480p / 720p / 1080p 时
-    /// 优先精确或最接近目标短边像素，等距选更高清，同清晰度按 H.264 优先于 HEVC。
+    /// `quality`: 空 / auto 时按「H.264 优先、清晰度优先」自动选流；`best` 时按「清晰度优先、同档 H.264 优先」；
+    /// 指定如 480p / 720p / 1080p 时优先精确或最接近目标短边像素，等距选更高清，同清晰度按 H.264 优先于 HEVC。
     private func selectTrack(_ info: [String: Any], requireEncryption: Bool, minimumPixels: Int, quality requestedQuality: String = "", acceptUndeclared: Bool = false) throws -> VideoTrack {
         let rawList = info["video_list"]
         let items = (rawList as? [Any] ?? Array(ProtocolJSON.dictionary(rawList).values)).map { ProtocolJSON.dictionary($0) }
         let normalizedQuality = requestedQuality.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let wantPx = (normalizedQuality.isEmpty || normalizedQuality == "auto" || normalizedQuality == "best") ? 0 : PlaybackQuality.pixels(of: normalizedQuality)
+        let preferHighest = PlaybackQuality.prefersHighestResolution(normalizedQuality)
         let compatible = items.compactMap { item -> (item: [String: Any], rank: Int, pixels: Int, shortSide: Int, qualityPixels: Int, quality: String)? in
             let meta = ProtocolJSON.dictionary(item["video_meta"]), codec = firstText(item["codec_type"],meta["codec_type"]).lowercased()
             let rank = ["h264","avc","avc1"].contains(codec) ? 0 : ["hevc","h265","hvc1","hev1","bytevc1"].contains(codec) ? 1 : 2
@@ -452,6 +453,11 @@ actor DramaAPI {
                 let bDist = b.qualityPixels > 0 ? abs(b.qualityPixels - wantPx) : Int.max
                 if aDist != bDist { return aDist < bDist }
                 if a.qualityPixels != b.qualityPixels { return a.qualityPixels > b.qualityPixels }
+                return a.rank < b.rank
+            }
+            // 最高清：清晰度是第一优先级，编码只作为同分辨率下的兜底（H.264 更省解码开销）。
+            if preferHighest {
+                if a.pixels != b.pixels { return a.pixels > b.pixels }
                 return a.rank < b.rank
             }
             return a.rank == b.rank ? a.pixels > b.pixels : a.rank < b.rank

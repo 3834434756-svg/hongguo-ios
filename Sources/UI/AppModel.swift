@@ -145,7 +145,9 @@ final class AppModel: ObservableObject {
         preloadNext = defaults.object(forKey: "preloadNext") as? Bool ?? false
         let saved = defaults.float(forKey: "speed")
         speed = PlaybackSpeed.normalize(saved)
-        playbackQuality = PlaybackQuality.normalize(defaults.string(forKey: "playbackQuality"))
+        playbackQuality = defaults.object(forKey: "playbackQuality") == nil
+            ? PlaybackQuality.defaultQuality
+            : PlaybackQuality.normalize(defaults.string(forKey: "playbackQuality"))
         danmaku = DanmakuSettings.load(from: defaults)
         playerGestures = PlayerGestureSettings.load(from: defaults)
     }

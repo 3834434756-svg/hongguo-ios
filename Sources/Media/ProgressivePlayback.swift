@@ -18,9 +18,9 @@ final class ProgressivePlayback: NSObject, AVAssetResourceLoaderDelegate, @unche
         super.init()
         asset.resourceLoader.setDelegate(self, queue: queue)
     }
-    static func open(track: VideoTrack, episodeID: String,
+    static func open(track: VideoTrack, episodeID: String, readAhead: Int = 12,
                      progress: @Sendable @escaping (String, Double) -> Void = { _, _ in }) async throws -> ProgressivePlayback {
-        let source = try await ProgressiveSource.open(track: track, episodeID: episodeID, progress: progress)
+        let source = try await ProgressiveSource.open(track: track, episodeID: episodeID, readAhead: readAhead, progress: progress)
         do {
             try Task.checkCancellation()
             return await make(source: source)

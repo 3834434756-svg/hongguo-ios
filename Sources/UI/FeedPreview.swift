@@ -43,7 +43,11 @@ final class FeedPreview: ObservableObject {
             do {
                 let detail = try await DramaAPI.shared.detail(drama: drama)
                 guard let first = detail.episodes.first else { throw HGError.message("这部剧暂时没有可播放剧集") }
-                let quality = PlaybackQuality.normalize(UserDefaults.standard.string(forKey: "playbackQuality"))
+                // 与 AppModel 保持同一默认值，避免新安装时首页试看用「自动」、播放页用「最高清」。
+                let stored = UserDefaults.standard.object(forKey: "playbackQuality")
+                let quality = stored == nil
+                    ? PlaybackQuality.defaultQuality
+                    : PlaybackQuality.normalize(UserDefaults.standard.string(forKey: "playbackQuality"))
                 let track = try await DramaAPI.shared.track(episodeID: first.id, seriesID: detail.drama.id, quality: quality)
                 try Task.checkCancellation()
                 let item: AVPlayerItem
@@ -53,7 +57,8 @@ final class FeedPreview: ObservableObject {
                     self.pinnedURL = url
                     item = AVPlayerItem(url: url)
                 } else {
-                    let stream = try await ProgressivePlayback.open(track: track, episodeID: first.id) { _, _ in }
+                    // 首页试看只播开头几秒，预读窗口压到 4 块（1 MB），避免划走时白下载。
+                    let stream = try await ProgressivePlayback.open(track: track, episodeID: first.id, readAhead: 4) { _, _ in }
                     guard let self, self.ticket == ticket, !Task.isCancelled else { stream.close(); return }
                     self.stream = stream
                     item = AVPlayerItem(asset: stream.asset)

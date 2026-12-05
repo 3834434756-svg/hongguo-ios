@@ -1,0 +1,68 @@
+name: Build unsigned IPA (test build)
+
+# 只做编译与打包，不碰版本号、标签和更新源；正式发版仍走 release.yml。
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: Branch, tag or commit SHA to build
+        required: false
+        default: main
+  push:
+    branches: [main]
+    paths:
+      - 'Sources/**'
+      - 'Configuration/**'
+      - '.github/workflows/build-unsigned-ipa.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: hongguo-ios-test-build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: xcode-27
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+      - name: Show toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+      - name: Offline protocol, account, library, media and player tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash scripts/test-network.sh
+          bash scripts/test-account-rules.sh
+          bash scripts/test-updates.sh
+          bash scripts/test-library.sh
+          bash scripts/test-media.sh
+          bash scripts/test-progressive.sh
+          bash scripts/test-player-session.sh
+      - name: Build unsigned device IPA
+        shell: bash
+        run: bash scripts/build-unsigned.sh
+      - name: Upload IPA and checksum
+        uses: actions/upload-artifact@v4
+        with:
+          name: unsigned-ipa
+          path: |
+            dist/*.ipa
+            dist/*.sha256
+          retention-days: 14
+      - name: Preserve build log on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log
+          path: build/release-build.log
+          if-no-files-found: ignore
+          retention-days: 7

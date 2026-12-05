@@ -103,7 +103,11 @@ enum PlaybackSpeed {
 }
 
 enum PlaybackQuality {
-    static let options: [String] = ["", "480p", "720p", "1080p"]
+    /// `best` 表示「本集可用的最高清晰度」：先比短边像素，同清晰度才用 H.264 优先做兜底。
+    static let best = "best"
+    static let options: [String] = ["", best, "480p", "720p", "1080p"]
+    /// 新安装默认直接取最高清晰度，不再停在「自动」的 H.264 优先策略上。
+    static let defaultQuality = best
 
     static func normalize(_ raw: String?) -> String {
         let trimmed = (raw ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -111,8 +115,16 @@ enum PlaybackQuality {
     }
 
     static func label(_ quality: String) -> String {
-        let normalized = normalize(quality)
-        return normalized.isEmpty ? "自动" : normalized
+        switch normalize(quality) {
+        case "": return "自动"
+        case "best": return "最高清"
+        case let other: return other
+        }
+    }
+
+    /// 该档位是否要求「清晰度优先于编码」。
+    static func prefersHighestResolution(_ quality: String) -> Bool {
+        normalize(quality) == best
     }
 
     /// 取字符串里第一组连续数字（如 `1080p` / `超清 720P` -> 1080 / 720）；无则 0。

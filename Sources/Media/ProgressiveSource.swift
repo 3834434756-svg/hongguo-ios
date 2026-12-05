@@ -23,16 +23,22 @@ actor ProgressiveSource {
     private var closed = false
     private var length = 0
     private var networkBytes = 0
+    /// 预读窗口（块数）；0 表示关闭，只有播放链路会打开。
+    private var readAhead = 0
+    private var prefetchTasks: [Int: Task<Void, Never>] = [:]
+    private var lastReportAt = Date.distantPast
+    private var lastReportedBytes = -1
 
-    private init(cache: ProgressiveCache, fetch: @escaping Fetch, progress: @Sendable @escaping (String, Double) -> Void) {
+    private init(cache: ProgressiveCache, fetch: @escaping Fetch, readAhead: Int, progress: @Sendable @escaping (String, Double) -> Void) {
         self.cache = cache; self.fetch = fetch; self.progress = progress
+        self.readAhead = max(0, min(readAhead, 32))
     }
-    static func open(track: VideoTrack, episodeID: String, cache: ProgressiveCache = .shared,
+    static func open(track: VideoTrack, episodeID: String, readAhead: Int = 0, cache: ProgressiveCache = .shared,
                      fetch: Fetch? = nil, progress: @Sendable @escaping (String, Double) -> Void = { _, _ in }) async throws -> ProgressiveSource {
         guard !episodeID.isEmpty, episodeID.count <= 64, MediaRangeHTTP.allowed(track.url) else { throw MediaError.unavailable }
         let ranges = MediaRangeSession(url: track.url, backups: track.encrypted ? [] : track.backupURLs)
         let provider: Fetch = fetch ?? { range in try await ranges.read(range) }
-        let source = ProgressiveSource(cache: cache, fetch: provider, progress: progress)
+        let source = ProgressiveSource(cache: cache, fetch: provider, readAhead: readAhead, progress: progress)
         return try await withTaskCancellationHandler(operation: {
             do {
                 try await source.initialize(track: track, episodeID: episodeID)
@@ -84,7 +90,7 @@ actor ProgressiveSource {
             let plain = try HGCrypto.aesCTR(cipher, key: key, iv: probe.iv)
             try MP4Processor.validateStreamProbe(plain, plan: descriptor)
         }
-        report()
+        report(force: true)
     }
     func metrics() -> Metrics {
         let bytes = available.reduce(0) { $0 + min(ProgressiveCache.blockSize, length - $1 * ProgressiveCache.blockSize) }
@@ -131,6 +137,7 @@ actor ProgressiveSource {
         }
         try Task.checkCancellation()
         guard !closed else { throw CancellationError() }
+        schedulePrefetch(after: (offset + count - 1) / ProgressiveCache.blockSize)
         return output
     }
     private func raw(at offset: Int, count: Int) async throws -> Data {
@@ -191,9 +198,40 @@ actor ProgressiveSource {
     }
     private func remember(_ data: Data, block: Int) {
         memory[block] = data; order.removeAll { $0 == block }; order.append(block)
-        while order.count > 16 { memory.removeValue(forKey: order.removeFirst()) }
+        // 预读窗口 12 块，内存里留 32 块（8 MB），避免刚预读的分块又被挤出后回读磁盘。
+        while order.count > 32 { memory.removeValue(forKey: order.removeFirst()) }
     }
-    private func report() { let value = metrics(); progress("边下边播", min(1, Double(value.availableBytes) / Double(max(1, length)))) }
+    private func report(force: Bool = false) {
+        let value = metrics()
+        let now = Date()
+        // 每块 256 KB 都推一次进度会让 SwiftUI 播放页持续重算布局；节流到 4 次/秒或 2 MB 一跳。
+        if !force, now.timeIntervalSince(lastReportAt) < 0.25, value.availableBytes - lastReportedBytes < 2 * 1024 * 1024 { return }
+        lastReportAt = now; lastReportedBytes = value.availableBytes
+        progress("边下边播", min(1, Double(value.availableBytes) / Double(max(1, length))))
+    }
+    /// 预读后续分块：AVPlayer 每次只按需读 64 KB，没有预读时下一块总要等一次新建连接与 TLS 握手。
+    /// 保持最多 4 个请求在飞、窗口 `readAhead` 块，用来把「等下一块」从播放关键路径上移走。
+    private func schedulePrefetch(after block: Int) {
+        guard readAhead > 0, !closed, !paused, length > 0 else { return }
+        let lastBlock = (length - 1) / ProgressiveCache.blockSize
+        guard block < lastBlock else { return }
+        var target = block + 1
+        let end = min(lastBlock, block + readAhead)
+        while target <= end {
+            if prefetchTasks.count >= 4 { return }
+            if memory[target] == nil, !available.contains(target), pending[target] == nil, prefetchTasks[target] == nil {
+                // 必须捕获不可变的副本：直接捕获循环变量会变成按引用共享，多个预读任务会读到同一个块号。
+                let index = target
+                prefetchTasks[index] = Task { [weak self] in
+                    guard let self else { return }
+                    _ = try? await self.block(index)
+                    await self.finishPrefetch(index)
+                }
+            }
+            target += 1
+        }
+    }
+    private func finishPrefetch(_ block: Int) { prefetchTasks.removeValue(forKey: block) }
     private func integer(_ bytes: Data, at: Int, width: Int) throws -> Int {
         guard at >= 0, width <= bytes.count - at else { throw MediaError.invalidMedia }
         var value: UInt64 = 0
@@ -202,6 +240,11 @@ actor ProgressiveSource {
     }
     func setPaused(_ value: Bool) {
         paused = value
+        if value {
+            // 暂停时连预读一起停掉，避免退到后台还在偷偷吃流量。
+            for task in prefetchTasks.values { task.cancel() }
+            prefetchTasks.removeAll()
+        }
         if !value { let values = waiters.values; waiters.removeAll(); for waiter in values { waiter.resume() } }
     }
     private func waitUntilResumed() async throws {
@@ -225,6 +268,7 @@ actor ProgressiveSource {
         closed = true
         let values = waiters.values; waiters.removeAll(); for waiter in values { waiter.resume(throwing: CancellationError()) }
         for value in pending.values { value.task.cancel() }; pending.removeAll()
+        for task in prefetchTasks.values { task.cancel() }; prefetchTasks.removeAll()
         memory.removeAll(); sampleMemory.removeAll()
         if let key = cacheKey { cacheKey = nil; await cache.release(key) }
     }

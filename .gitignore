@@ -13,3 +13,7 @@ xcuserdata/
 .env
 .env.*
 Configuration/Local.xcconfig
+
+# Python bytecode
+__pycache__/
+*.pyc
