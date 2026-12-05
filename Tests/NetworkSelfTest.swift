@@ -459,8 +459,11 @@ import JavaScriptCore
         precondition(PlaybackSpeed.options == [0.5, 0.75, 1, 1.25, 1.5, 2, 2.5, 3])
         precondition(PlaybackSpeed.normalize(2.5) == 2.5 && PlaybackSpeed.normalize(3) == 3 && PlaybackSpeed.normalize(9) == 1)
         precondition(PlaybackSpeed.holdRate(for: 1.5) == 2 && PlaybackSpeed.holdRate(for: 2.5) == 2.5 && PlaybackSpeed.holdRate(for: 3) == 3)
-        precondition(PlaybackQuality.options == ["", "480p", "720p", "1080p"])
+        precondition(PlaybackQuality.options == ["", "best", "480p", "720p", "1080p"])
         precondition(PlaybackQuality.label("") == "自动" && PlaybackQuality.label("1080P") == "1080p")
+        precondition(PlaybackQuality.label("best") == "最高清" && PlaybackQuality.defaultQuality == "best")
+        precondition(PlaybackQuality.normalize("BEST") == "best" && PlaybackQuality.prefersHighestResolution("best"))
+        precondition(!PlaybackQuality.prefersHighestResolution("") && PlaybackQuality.fallbackNotice(requested: "best", actualDefinition: "720p") == nil)
         precondition(PlaybackQuality.fallbackNotice(requested: "", actualDefinition: "720p") == nil)
         precondition(PlaybackQuality.fallbackNotice(requested: "1080p", actualDefinition: "1080p") == nil)
         precondition(PlaybackQuality.fallbackNotice(requested: "720p", actualDefinition: "700p") == nil)
@@ -494,6 +497,15 @@ import JavaScriptCore
         ]]
         let tieTrack = try await qualityAPI.modelTrack(tieModel, quality: "720p")
         precondition(tieTrack.definition == "900p", "Equidistant fallback prefers higher resolution")
+        // 最高清：清晰度优先于编码；自动仍按 H.264 优先，两者在 HEVC 独占 1080p 时结果不同。
+        let hevcOnly1080: [String: Any] = ["video_list": [
+            streamRow(codec: "h264", width: 720, height: 1280, def: "720p"),
+            streamRow(codec: "hevc", width: 1080, height: 1920, def: "1080p"),
+        ]]
+        let bestTrack = try await qualityAPI.modelTrack(hevcOnly1080, quality: "best")
+        precondition(bestTrack.definition == "1080p" && bestTrack.url.lastPathComponent == "hevc_1080p.mp4", "最高清 takes the highest short side even when only HEVC has it")
+        let autoHevcTrack = try await qualityAPI.modelTrack(hevcOnly1080)
+        precondition(autoHevcTrack.definition == "720p" && autoHevcTrack.url.lastPathComponent == "h264_720p.mp4", "自动 still prefers H.264")
         print("PASS: playback speeds, manual quality selection and nearest fallback.")
         // Website boards: escaped router payload, page checks, and suggestion limits.
         func rankPage(_ route: String, number: Int = 1, success: Bool = true) -> String {
